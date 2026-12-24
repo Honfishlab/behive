@@ -95,7 +95,11 @@ def _path_specs(claim: str, index: int, topic: str = "") -> list[tuple[str, str,
          "Explores practical possibilities while keeping them explicitly provisional."),
     ]
     first = (index * 2) % len(frontiers)
-    return [frontiers[first], frontiers[(first + 1) % len(frontiers)]]
+    pair = [frontiers[first], frontiers[(first + 1) % len(frontiers)]]
+    if index % 10 == 9:
+        pair[-1] = ("boundary_check", f"Under which conditions does the observation {observation} cease to hold?",
+                    "Tests a boundary condition while reserving most paths for exploration.")
+    return pair
 
 
 def _plan(path_type: str, question: str, claim: str, topic: str = "") -> dict:
@@ -193,17 +197,26 @@ def generate_paths(mission_id: str, project_id: str | None = None, limit: int = 
     ).fetchall()
     all_terms = [_words(r[3]) for r in rows]
     generated = 0
+    known = [_words(r[0]) for r in db.execute(
+        "SELECT question FROM hive_questions WHERE project_id=? AND status<>'archived'", [project_id]
+    ).fetchall()]
     for index, (finding_id, claim_id, question_id, claim, confidence, novelty) in enumerate(rows):
         overlap = max((len(all_terms[index] & terms) / max(1, len(all_terms[index] | terms))
                        for j, terms in enumerate(all_terms) if j != index), default=0)
         for path_type, question, rationale in _path_specs(claim, index, topic):
+            terms = _words(question)
+            similarity = max((len(terms & k)/max(1,len(terms | k)) for k in known), default=0)
+            if similarity >= .82:
+                continue
+            known.append(terms)
+            rationale += f" New direction: {path_type.replace('_',' ')}; closest question shares {similarity:.0%} of its distinct terms."
             uncertainty = max(.2, 1-float(confidence or .5))
             impact = min(1, .55 + float(novelty or .5)*.35)
             connection = min(1, .35 + overlap)
             testability = .68
             availability = .72 if path_type in ("adjacent_system","cross_domain","emerging_signal") else .65
             cost = .42 if path_type in ("emerging_signal","unexplained_link") else .5
-            duplication = overlap*.45
+            duplication = max(overlap*.45, similarity)
             score = round(.16*uncertainty+.25*impact+.29*connection+.1*testability+
                           .13*availability-.03*cost-.10*duplication, 4)
             path_id = "dp_" + sha1(f"{project_id}|{finding_id}|{path_type}".encode()).hexdigest()[:18]

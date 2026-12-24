@@ -1225,6 +1225,16 @@ def _retrieval_adequacy(mission_id: str) -> dict:
 
 
 def _classify_no_claim_outcome(mission_id: str, default_code: str) -> str:
+    con = _connect_db(read_only=True)
+    try:
+        if not con.execute("SELECT 1 FROM hive_sources WHERE mission_id=? LIMIT 1", [mission_id]).fetchone():
+            return "retrieval_failed"
+        if not con.execute("SELECT 1 FROM hive_content WHERE mission_id=? AND word_count>=40 AND COALESCE(harvest_method,'') NOT IN ('snippet_fallback','web_httpx_error') LIMIT 1", [mission_id]).fetchone():
+            return "full_text_unavailable"
+        if con.execute("SELECT 1 FROM hive_evidence_ledger WHERE mission_id=? AND stage='extract' AND item_type='batch' AND status='failed' LIMIT 1", [mission_id]).fetchone():
+            return "extractor_unavailable"
+    finally:
+        con.close()
     adequacy = _retrieval_adequacy(mission_id)
     return default_code if adequacy["adequate"] else "retrieval_inadequate"
 
@@ -1267,6 +1277,12 @@ def _record_insufficient_evidence(mission_id: str, document_count: int,
         f"The system found {document_count} candidate records but could not extract any defensible, "
         "source-linked findings for this question. No substantive conclusion should be drawn yet."
     )
+    assessment = {
+        "extractor_unavailable": "Verification did not finish. The saved documents are available to retry; zero findings is not an evidence boundary.",
+        "retrieval_failed": "No sources were retrieved. Retry source discovery.",
+        "full_text_unavailable": "Sources were located but no usable text reached extraction. Retry harvesting.",
+        "extractor_no_supported_claims": "The extractor returned no supported claims from the reviewed material. This does not establish absence in the literature.",
+    }.get(outcome_code, assessment)
     useful_gaps = [(q, p) for q, p in gaps
                    if "insufficient data" not in (q or "").lower()
                    and not (q or "").lower().startswith("research gap")]

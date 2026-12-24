@@ -40,7 +40,7 @@ def get_living_summary(mission_id: str, force: bool = False) -> dict:
     db = connect(); ensure_schema(db)
     mission = db.execute("SELECT topic,status,phase FROM hive_missions WHERE id=?", [mission_id]).fetchone()
     if not mission: db.close(); raise ValueError('Mission not found')
-    project = db.execute("SELECT id FROM hive_projects WHERE LOWER(TRIM(root_question))=LOWER(TRIM(?)) LIMIT 1", [mission[0]]).fetchone()
+    project = db.execute("SELECT project_id FROM hive_missions WHERE id=? AND project_id IS NOT NULL", [mission_id]).fetchone()
     questions = db.execute("SELECT id,parent_id,question,depth,status,priority FROM hive_questions WHERE project_id=? AND status!='archived' ORDER BY depth,priority DESC", [project[0]]).fetchall() if project else []
     findings = db.execute("SELECT claim,evidence,source_url,confidence,quality_score,claim_type FROM hive_claims WHERE mission_id=? AND (is_garbage=FALSE OR is_garbage IS NULL) ORDER BY quality_score DESC LIMIT 500", [mission_id]).fetchall()
     frontiers = db.execute("SELECT title,rationale,absence_type,priority FROM hive_frontiers WHERE mission_id=? AND status='open' ORDER BY priority DESC LIMIT 40", [mission_id]).fetchall()

@@ -86,6 +86,22 @@ def build_intent(topic: str) -> ResearchIntent:
     for canonical, aliases in _ALIASES.items():
         if any(_contains(normalized, alias) for alias in aliases):
             entities.append({"canonical": canonical, "aliases": aliases})
+    if mode == "portfolio":
+        # Explicitly named branches, including non-biomedical investigations.
+        for phrase in re.findall(r'["“]([^"”]{2,80})["”]', topic):
+            canonical = _norm(phrase)
+            if canonical and canonical not in {e["canonical"] for e in entities}:
+                entities.append({"canonical": canonical, "aliases": [phrase]})
+        # Plain-language lists: capture bounded subjects, not the entire prompt.
+        listed = re.search(r"(?:evidence map of|compare evidence on)\s+(.+?)(?:\s+(?:across|in|for|with respect to)\s|[?.;]|$)", topic, re.I)
+        if listed:
+            parts = re.split(r",\s*|\s+and\s+", listed[1], flags=re.I)
+            for part in parts if len(parts)>1 else []:
+                name = _norm(part)
+                if name and len(name.split())<=5 and not any(
+                    _contains(name, alias) for ent in entities for alias in ent["aliases"]
+                ):
+                    entities.append({"canonical": name, "aliases": [name]})
     if not entities:
         # Acronyms are often the most information-bearing biomedical subjects.
         acronyms = re.findall(r"(?<![A-Za-z0-9])([A-Z][A-Z0-9-]{1,8}\+?)(?![A-Za-z0-9])", topic or "")
@@ -212,9 +228,11 @@ def build_query_families(topic: str) -> list[dict]:
                 {"purpose": "trial verification", "query": 'NCT07589764 IGFBP7 HMB ALS clinical trial'},
                 {"purpose": "datasets", "query": 'IGFBP7 IGFBP7-AS1 ALS transcriptomics single cell GEO'},
             ]
-        families = [{"purpose": entity["canonical"], "query": f"{subject_for(entity)} review evidence"}
-                    for entity in intent.primary_entities]
-        return families[:8]
+        context = " ".join(c["aliases"][0] for c in intent.contexts[:2])
+        return [{"purpose": f"{entity['canonical']}: {target}",
+                 "query": f"{subject_for(entity)} {context} {target}".strip()}
+                for target in ("measured outcomes", "comparative evidence")
+                for entity in intent.primary_entities][:8]
     subject = " ".join(subjects)
     contexts = [c["canonical"] for c in intent.contexts]
     families = [{"purpose": "overview", "query": f"{subject} review mechanism"}]

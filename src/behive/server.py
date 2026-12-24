@@ -655,7 +655,7 @@ async def recover_research(mission_id: str):
                 "attempt": recovery_attempt,
                 "checkpoints": {"sources": sources, "content": content, "claims": claims},
                 "message": (f"Insufficient corpus detected; running a fresh, diversified authority search"
-                            if insufficient else
+                            if insufficient and stage == "scout" else
                             f"Reusing {sources} sources and {content} documents; resuming at {stage}")}
     except HTTPException:
         raise

@@ -15,6 +15,55 @@ from behive.discovery import QuestionSignal, connection_strength, rank_frontier,
 router = APIRouter(prefix="/projects", tags=["living research"])
 
 
+@router.get("/{project_id}/questions/{question_id}/evidence")
+def question_evidence(project_id: str, question_id: str):
+    """Read the question's own attempts; never substitute the active project or root."""
+    from html import escape
+    from fastapi.responses import HTMLResponse
+    from urllib.parse import urlsplit
+    def e(value):
+        return escape(str(value or ""))
+    def source(url, label):
+        if url and urlsplit(url).scheme in ("https", "http"):
+            return f'<a href="{e(url)}" rel="noreferrer">{e(label)}</a>'
+        return e(label)
+    con = _db()
+    try:
+        cur = con.cursor()
+        cur.execute("SELECT question,status FROM hive_questions WHERE project_id=%s AND id=%s", (project_id,question_id))
+        q = cur.fetchone()
+        if not q:
+            raise HTTPException(404, "Question not found in this investigation")
+        cur.execute("SELECT id,status,quality_metrics FROM hive_missions WHERE project_id=%s AND question_id=%s ORDER BY created_at DESC", (project_id,question_id))
+        runs = cur.fetchall()
+        body = [f'<a href="/app">Research workspace</a><h1>{e(q[0])}</h1><p>Branch status: {e(q[1])} · {len(runs)} linked attempts</p>']
+        if not runs:
+            body.append("No linked attempt yet. Use Research now on this question to prioritize it.")
+        for mid,status,metrics in runs:
+            body.append(f'<hr><h2>Attempt {e(mid)}</h2><p>{e(status)} · {e((metrics or {}).get("outcome_code"))}</p>')
+            cur.execute("SELECT normalized_query FROM hive_research_queries WHERE mission_id=%s ORDER BY attempted_at", (mid,))
+            body.append('<h3>Recorded searches</h3>' + ('<ul>'+''.join(f'<li>{e(r[0])}</li>' for r in rows)+'</ul>' if (rows:=cur.fetchall()) else 'No search text logged for this attempt.'))
+            cur.execute("SELECT title,url FROM hive_content WHERE mission_id=%s ORDER BY title", (mid,))
+            docs=cur.fetchall()
+            body.append(f'<details><summary>{len(docs)} collected documents</summary><ul>'+''.join('<li>'+source(u,t or u)+'</li>' for t,u in docs)+'</ul></details>')
+            cur.execute("SELECT claim,evidence,source_url FROM hive_claims WHERE mission_id=%s AND NOT COALESCE(is_garbage,false)", (mid,))
+            claims=cur.fetchall()
+            body.append(f'<h3>{len(claims)} findings</h3>'+''.join(f'<p>{e(c)}</p><blockquote>{e(v)} {source(u,"Source")}</blockquote>' for c,v,u in claims))
+            cur.execute("SELECT passage,source_url FROM hive_evidence_passages WHERE mission_id=%s AND claim_id IS NULL", (mid,))
+            excerpts=cur.fetchall()
+            body.append(f'<details><summary>{len(excerpts)} unreviewed excerpts — not findings</summary>'+''.join(f'<blockquote>{e(p)} {source(u,"Source")}</blockquote>' for p,u in excerpts)+'</details>')
+            if status=="insufficient":
+                code=(metrics or {}).get("outcome_code")
+                advice={"extractor_unavailable":"Verification blocked. Retry verification using the saved documents after the provider is available.",
+                        "retrieval_inadequate":"Source coverage was incomplete. Retry discovery.",
+                        "full_text_unavailable":"No usable source text was available. Retry harvesting.",
+                        "extractor_no_supported_claims":"The reviewed material yielded no supported claim. Try a different search."}
+                body.append(f'<p>{e(advice.get(code,"Inspect this attempt before retrying."))}</p><button data-run="{e(mid)}">Recover this attempt</button> <output></output>')
+        return HTMLResponse('<meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Question evidence</title><style>body{max-width:52rem;margin:3rem auto;padding:0 1rem;font:1rem/1.55 system-ui;color:#19392c}blockquote{border-left:3px solid #abc;padding-left:1em}a{color:#196249}details{margin:1em 0}</style><main>'+''.join(body)+'</main><script>document.onclick=async e=>{let b=e.target;if(!b.dataset.run)return;b.disabled=true;try{let r=await fetch("/research/"+encodeURIComponent(b.dataset.run)+"/recover",{method:"POST"});let j=await r.json();b.nextElementSibling.textContent=j.message||j.detail||r.status}catch{b.nextElementSibling.textContent="Request outcome unknown; refresh before retrying."}}</script>')
+    finally:
+        con.close()
+
+
 def _db():
     from behive.server import get_db
     return get_db()
