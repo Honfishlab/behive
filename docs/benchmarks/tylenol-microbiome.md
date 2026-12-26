@@ -118,3 +118,29 @@ PYTHONPATH=src python -m pytest -q --noconftest \
 
 Use the project's actual local Spark endpoint for the separate fixed-input
 scorer; it does not modify the live investigation database.
+
+## Follow-up: restoring a missed direct finding
+
+After the initial benchmark, a saved-corpus targeted replay of the comparative
+culture observation found the concrete cause of the false negative. The
+reviewer's generic section window omitted the Results paragraph preceding the
+verified quote, so it did not identify the measured endpoint. The repaired
+reviewer supplies the exact cited neighborhood first and retains the overview
+for methods and discrepancies. It accepted the in-vitro observation with the
+original source, controls, named cultures and time-specific outcome.
+
+A second bug was reproduced at the dashboard entry point: a legacy lexical
+topic filter re-quarantined the source-verified observation when the client
+read the research results. The repair preserves a direct review only when
+the supported citation, source, claim, question and review fingerprint still
+match; stale or unsupported reviews do not qualify. The project history count
+excludes superseded findings. Repeated reads of the research results, report,
+project history and workspace all returned exactly one distinct visible
+finding. The original dataset, review history and adult-human evidence
+boundary were preserved. The final consolidated report now has 31 reviewed
+candidates: one direct in-vitro observation and 30 background/rejected
+candidates. This is not human clinical evidence, independence, or treatment
+guidance. Retrieval recall, including the previously missed human cohort
+anchor, remains a limitation. No search was seeded or invented to force the
+result. The 93 focused code tests passed; the independent synthetic Spark
+scoring suite passed all seven cases again.

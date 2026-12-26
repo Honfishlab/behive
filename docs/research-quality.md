@@ -74,3 +74,16 @@ Git records code and documentation, not database or research files. Keep
 private per-installation backups of the app data and database before rebuilding.
 Never commit `.env`, database dumps, credentials, private source material or
 user investigation exports.
+
+## Citation and display integrity
+
+For long articles, the quality reviewer receives the verified citation's
+immediate original source neighborhood before the general section overview.
+This protects late Results paragraphs and the endpoint of a dependent phrase
+from omission. A direct review may override a legacy keyword-only relevance
+gate only while its citation audit is supported and its exact source,
+question, claim and quote fingerprint remain unchanged. An unsupported or
+stale review cannot restore a quarantined claim. Background/rejected reviews
+cannot be revived by keyword overlap. Project history excludes superseded
+findings. Include repeated reads of the research results and project
+workspace in the end-to-end regression check, not just report generation.

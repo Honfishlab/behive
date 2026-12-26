@@ -185,3 +185,43 @@ def test_recover_verbatim_strain_and_comparator_from_actual_source_context():
     r=validate_review(1,claim,quote,body,"Study","Effect on microbiome","full_text",review)
     assert r["verdict"]=="direct" and "control and treatment"==r["fields"]["comparator"]
     assert len(r["population_evidence"])==2
+
+
+def test_citation_neighborhood_preserves_late_endpoint_and_general_context():
+    from behive.engine.research_quality import citation_context_window
+    quote="Compared with controls, production was reduced at 2.5 h."
+    source=("Abstract: dose comparison. Materials and Methods: controlled experiment. "
+            +"front "*5000+" Results: Production of lactic acid was quantified. "
+            +quote+" Discussion: effects are model-specific. "+"tail "*1000)
+    window=citation_context_window(source,quote)
+    assert "Production of lactic acid was quantified." in window
+    assert quote in window and "Materials and Methods: controlled experiment" in window
+    assert len(window)<len(source)
+    split=source.replace("production was reduced","production\nwas reduced")
+    assert "Production of lactic acid was quantified." in citation_context_window(split,quote)
+
+
+def test_citation_window_missing_quote_does_not_invent_context():
+    from behive.engine.research_quality import citation_context_window
+    body="Recorded source text; no matching passage. "*600
+    result=citation_context_window(body,"An invented endpoint was measured.")
+    assert "An invented endpoint" not in result
+
+
+def test_current_direct_review_cannot_be_overruled_by_topic_alias_fallback():
+    from behive.engine.research_quality import review_fingerprint, reviewed_direct_is_current, _space
+    from behive.engine.study_registry import hash_text
+    topic="Tylenol and effect on microbiome"
+    claim="Acetaminophen reduced bacterial culture lactate production."
+    quote="Compared with controls, production of lactic acid was reduced."
+    body="Bacterial cultures received acetaminophen. "+quote
+    url="https://doi.org/10.1234/fixture"
+    review={"verdict":"direct","claim":claim,"source_url":url,"material_level":"full_text",
+            "quote_key":hash_text(_space(quote)),
+            "review_hash":review_fingerprint(topic,claim,quote,body,"full_text","supported")}
+    assert reviewed_direct_is_current(review,topic,claim,url,quote,body,"supported")
+    assert not reviewed_direct_is_current(review,topic,claim,url,quote,body,"unsupported")
+    assert not reviewed_direct_is_current(review,topic+" in adults",claim,url,quote,body,"supported")
+    assert not reviewed_direct_is_current(review,topic,claim,url,quote,body+" changed","supported")
+    assert not reviewed_direct_is_current({**review,"verdict":"background"},topic,claim,url,quote,body,"supported")
+    assert not reviewed_direct_is_current(review,topic,claim,url,quote+" altered",body,"supported")

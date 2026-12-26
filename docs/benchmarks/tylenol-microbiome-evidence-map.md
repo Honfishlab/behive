@@ -64,3 +64,17 @@ human observational and in-vitro observations. Those tests are not seven
 independent studies or evidence of clinical effectiveness. See
 [the detailed engineering benchmark](tylenol-microbiome.md) for the exact scope,
 iterations, test command and limitations.
+
+## Follow-up: recovered culture evidence
+
+A citation-neighborhood and dashboard handoff repair recovered one direct
+in-vitro observation from the already-retrieved [two-species culture
+study](https://doi.org/10.1007/s10529-026-03765-x). In the source's culture
+comparison, acetaminophen-exposed cultures had lower early lactate production
+than controls; this observation is limited to the experimental cultures and
+time point, not a demonstrated change in an adult human gut. The earlier
+zero-finding count records the initial benchmark before this repair. In the
+corrected project one direct observation and 30 background/rejected
+candidates appear in the consolidated report. The adult-human question still
+has no accepted direct observation; no independent replication or human
+approval is claimed.

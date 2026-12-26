@@ -346,7 +346,7 @@ def list_projects():
         cur.execute(
             "SELECT p.id,p.title,p.root_question,p.status,p.updated_at,COUNT(DISTINCT q.id),COUNT(DISTINCT f.id) "
             "FROM hive_projects p LEFT JOIN hive_questions q ON q.project_id=p.id "
-            "LEFT JOIN hive_findings f ON f.project_id=p.id GROUP BY p.id ORDER BY p.updated_at DESC"
+            "LEFT JOIN hive_findings f ON f.project_id=p.id AND f.status NOT IN ('contradicted','superseded') GROUP BY p.id ORDER BY p.updated_at DESC"
         )
         rows = cur.fetchall()
     return {"projects": [{"id": r[0], "title": r[1], "root_question": r[2], "status": r[3],
