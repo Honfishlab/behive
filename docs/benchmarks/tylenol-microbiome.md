@@ -137,10 +137,68 @@ match; stale or unsupported reviews do not qualify. The project history count
 excludes superseded findings. Repeated reads of the research results, report,
 project history and workspace all returned exactly one distinct visible
 finding. The original dataset, review history and adult-human evidence
-boundary were preserved. The final consolidated report now has 31 reviewed
+boundary were preserved. At that checkpoint the consolidated report had 31 reviewed
 candidates: one direct in-vitro observation and 30 background/rejected
 candidates. This is not human clinical evidence, independence, or treatment
 guidance. Retrieval recall, including the previously missed human cohort
 anchor, remains a limitation. No search was seeded or invented to force the
 result. The 93 focused code tests passed; the independent synthetic Spark
 scoring suite passed all seven cases again.
+
+## Latest saved-corpus replay and audit (2026-12-26 UTC)
+
+A subsequent process-stage recovery completed at 05:40 UTC (December 25,
+19:40 HST) using the same existing root corpus of 29 source rows and 24
+document rows. The following snapshot was verified through the results,
+status and analysis endpoints and the stored quality and citation audits
+on December 26 at 16:00 UTC. The research was terminal and the project
+policy was paused; no additional live research was started for this audit.
+
+| Scope | Reviewed candidates | Citation-supported | Marked direct by automation | Background | Rejected |
+|---|---:|---:|---:|---:|---:|
+| Broad root, latest replay | 31 | 27 | 3 | 13 | 15 |
+| Adult-human branch | 12 | 12 | 0 | 7 | 5 |
+| Consolidated | 43 | 39 | 3 | 20 | 20 |
+
+Three findings from two full-text study records were visible in the
+dashboard and consolidated report. The increase in accepted findings is
+not the same as an increase in validated scientific conclusions. Source
+inspection identified two material scope errors:
+
+1. **Microgreen rat model** ([publication](https://europepmc.org/article/MED/42941174)):
+   the observed microbiota difference compares a beetroot-tarragon
+   microgreen intervention with a paracetamol-only injury model.
+   It is background for the drug-alone question, not direct evidence
+   that paracetamol produced the difference.
+2. **Two-species culture comparison** ([publication](https://doi.org/10.1007/s10529-026-03765-x),
+   Figure 1C): the earlier source-checked finding of reduced early
+   lactate production relative to controls remains an eligible direct
+   observation in this laboratory model, not a human clinical finding.
+3. **Concentration-response culture measurement** (same publication,
+   Figure 2B): the cited eight-hour measurement is from the
+   *Lactococcus lactis* minimum-effective-concentration experiment.
+   The automated claim extends that numerical comparison to
+   *Clostridium butyricum* and the co-culture without support from
+   this passage. Withhold the broader claim; a properly limited
+   single-species observation needs a new scoped review.
+
+Thus the displayed count is three, but only the second observation passed
+this follow-up scope check as written. Do not interpret the two papers as
+independent corroboration of a single human or whole-microbiome effect.
+The adult-human branch remains at an evidence boundary, not proof that
+there is no human evidence. Neither independent corroboration nor human
+approval is established in the application.
+
+**Next engineering work (not implemented in this documentation update):**
+require that a direct claim's measured intervention is the question's
+actual exposure (not simply a drug present in the model or control);
+bind each numeric comparison to its specific figure/experiment, species,
+arm and endpoint; add negative controls for these two failure modes.
+Recheck the previous valid culture result as a positive control. Preserve
+the separate retrieval-recall benchmark.
+
+Runtime verification: BeHive healthy, Spark ready, cloud inference not
+authorized, and no research worker running. The last source implementation
+is commit `ce5138a88c944473f36c85ab08c9feeffc4b6324`; its previously verified
+93 focused tests and 7/7 controlled Spark cases remain historical test
+results, not a fresh test run on this documentation-only update.

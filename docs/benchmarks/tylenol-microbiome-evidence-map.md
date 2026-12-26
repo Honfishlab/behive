@@ -73,8 +73,30 @@ study](https://doi.org/10.1007/s10529-026-03765-x). In the source's culture
 comparison, acetaminophen-exposed cultures had lower early lactate production
 than controls; this observation is limited to the experimental cultures and
 time point, not a demonstrated change in an adult human gut. The earlier
-zero-finding count records the initial benchmark before this repair. In the
-corrected project one direct observation and 30 background/rejected
-candidates appear in the consolidated report. The adult-human question still
+zero-finding count records the initial benchmark before this repair. At that correction checkpoint one direct observation and 30
+background/rejected candidates appeared in the consolidated report. The adult-human question still
 has no accepted direct observation; no independent replication or human
 approval is claimed.
+
+## Latest review snapshot (December 26, 2026)
+
+The subsequent saved-corpus replay left three displayed observations
+across two source studies; the consolidated report evaluated 43
+candidates (39 citation-supported, 40 background or rejected, three
+automatically marked direct). Relevance and experimental scope merit
+a separate human-readable check:
+
+| Source and context | Follow-up scope assessment |
+|---|---|
+| [Rat liver-injury model, PMID 42941174](https://europepmc.org/article/MED/42941174) | Background: microbiota changes are credited to the microgreen intervention against a drug-only model, not to drug exposure alone. |
+| [Isolated bacterial cultures, Figure 1C](https://doi.org/10.1007/s10529-026-03765-x) | The early lactate-production comparison is direct laboratory evidence in its tested culture context. |
+| [Same culture study, Figure 2B](https://doi.org/10.1007/s10529-026-03765-x) | The later concentration-response measurement is specific to the *L. lactis* experiment; the app's broader species/co-culture attribution is not supported. Re-extract and review at the correct scope before acceptance. |
+
+The three dashboard findings are exactly what the application displayed,
+not three verified scientific conclusions. The adult-human branch has
+zero direct observations and the project is paused. No clinical inference,
+human approval or independent replication is claimed. See the updated
+[engineering benchmark](tylenol-microbiome.md#latest-saved-corpus-replay-and-audit-2026-12-26-utc)
+for counts, provenance and next quality tests. The earlier sections record
+the original run and first correction; this section supersedes those counts
+for current reporting purposes without rewriting the historical result.
