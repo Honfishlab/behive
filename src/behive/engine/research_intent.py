@@ -10,6 +10,13 @@ from dataclasses import asdict, dataclass, field
 
 
 _ALIASES = {
+    "acetaminophen": ["acetaminophen", "paracetamol", "tylenol", "apap"],
+    "methylene blue": ["methylene blue", "methylthioninium chloride", "methylthioninium"],
+    "gut microbiota": ["gut microbiota", "gut microbiome", "intestinal microbiota", "intestinal microbiome",
+                       "gut flora", "intestinal flora", "fecal microbiota", "faecal microbiota",
+                       "fecal microbiome", "faecal microbiome", "gastrointestinal microbiota",
+                       "gastrointestinal microbiome", "enteric microbiota"],
+    "butyrate": ["butyrate", "butyric acid"],
     "igfbp7": ["igfbp7", "igfbp-7", "insulin-like growth factor binding protein 7", "angiomodulin"],
     "hmb": ["hmb", "beta-hydroxy-beta-methylbutyrate", "beta hydroxy beta methylbutyrate"],
     "igf-1": ["igf-1", "igf1", "insulin-like growth factor 1", "insulin like growth factor i"],
@@ -44,6 +51,10 @@ _GENERIC = {
     "effect", "effects", "research", "question", "energy", "repair", "levels",
     "clinical", "study", "studies", "human", "health", "disease", "diseases",
     "other", "what", "where", "when", "which", "does", "with", "from", "into",
+    "administration", "administering", "administered", "impact", "impacts", "affect", "affects",
+    "influence", "influences", "potential", "negative", "positive", "composition", "diversity",
+    "stability", "functional", "consequences", "consequence", "production", "models", "model",
+    "measured", "outcomes", "outcome", "relationship", "association", "associated",
     "about", "their", "most", "more", "current", "evidence", "therapy", "therapies",
 }
 
@@ -77,6 +88,36 @@ class ResearchIntent:
         return asdict(self)
 
 
+def _explicit_relation_entities(normalized: str) -> list[dict]:
+    """Preserve both sides of clear relations when no known alias exists."""
+    patterns = (
+        r"^(?:how|to what extent) (?:does|do|can|could) (.+?) (?:affects?|impacts?|influences?|changes?|alters?) (.+)$",
+        r"(?:effects?|impact|influence|consequences) of (.+?) (?:on|upon) (.+)$",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, normalized)
+        if not match:
+            continue
+        result = []
+        for side in match.groups():
+            side = re.sub(r"^(?:the |a |an )?(?:administration|use|application|introduction) of ", "", side)
+            side = re.split(r"\b(?:in|among|under|during|using|with respect to)\b", side, maxsplit=1)[0]
+            tokens = [t for t in side.split() if t not in _GENERIC and t not in {"the", "a", "an", "of", "and", "or", "to"}]
+            if not 1 <= len(tokens) <= 4 or not any(len(t) >= 4 for t in tokens):
+                break
+            name = " ".join(tokens)
+            last = tokens[-1]
+            aliases = [name]
+            if last.endswith("s") and len(last) > 4 and not last.endswith(("ss", "us", "is")):
+                aliases.append(" ".join(tokens[:-1] + [last[:-1]]))
+            elif not last.endswith("s") and len(last) > 3:
+                aliases.append(" ".join(tokens[:-1] + [last + "s"]))
+            result.append({"canonical": name, "aliases": aliases})
+        if len(result) == 2 and result[0]["canonical"] != result[1]["canonical"]:
+            return result
+    return []
+
+
 def build_intent(topic: str) -> ResearchIntent:
     normalized = _norm(topic)
     portfolio_markers = ("broad evidence", "evidence map", "across human", "published and registered",
@@ -86,6 +127,9 @@ def build_intent(topic: str) -> ResearchIntent:
     for canonical, aliases in _ALIASES.items():
         if any(_contains(normalized, alias) for alias in aliases):
             entities.append({"canonical": canonical, "aliases": aliases})
+    if not any(e["canonical"]=="gut microbiota" for e in entities) and (
+        _contains(normalized,"microbiome") or _contains(normalized,"microbiota")):
+        entities.append({"canonical":"gut microbiota","aliases":_ALIASES["gut microbiota"]+["microbiome","microbiota"]})
     if mode == "portfolio":
         # Explicitly named branches, including non-biomedical investigations.
         for phrase in re.findall(r'["“]([^"”]{2,80})["”]', topic):
@@ -114,6 +158,8 @@ def build_intent(topic: str) -> ResearchIntent:
             entities.append({"canonical": canonical, "aliases": [canonical]})
             if len(entities) >= 3:
                 break
+    if not entities:
+        entities = _explicit_relation_entities(normalized)
     if not entities:
         tokens = [t for t in re.findall(r"[a-z0-9-]{4,}", normalized) if t not in _GENERIC]
         if tokens:
@@ -203,6 +249,19 @@ def assess_corpus_adequacy(topic: str, records: list[dict]) -> dict:
     }
 
 
+def focused_intersection_query(topic: str) -> str:
+    """One bounded, concept-anchored registry query for an explicit intersection."""
+    intent = build_intent(topic)
+    if intent.mode != "intersection" or len(intent.primary_entities) < 2:
+        return topic
+    groups = []
+    for entity in intent.primary_entities:
+        aliases = entity["aliases"][:3]
+        alternatives = [f'"{a}"' for a in aliases if len(a) >= 4] or [f'"{aliases[0]}"']
+        groups.append("(" + " OR ".join(alternatives) + ")" if len(alternatives) > 1 else alternatives[0])
+    return " AND ".join(groups)
+
+
 def build_query_families(topic: str) -> list[dict]:
     intent = build_intent(topic)
     if not intent.primary_entities:
@@ -210,6 +269,8 @@ def build_query_families(topic: str) -> list[dict]:
     def subject_for(entity: dict) -> str:
         if entity["canonical"] == "nad":
             return '("NAD+" OR "nicotinamide adenine dinucleotide" OR NADH)'
+        if entity["canonical"] in {"methylene blue", "gut microbiota", "acetaminophen"}:
+            return "(" + " OR ".join(f'"{a}"' for a in entity["aliases"][:3]) + ")"
         if entity["canonical"] == "gold nanoparticle":
             return '("gold nanoparticle" OR AuNP OR "colloidal gold")'
         return f'"{entity["aliases"][0]}"'
@@ -279,3 +340,24 @@ def build_competing_hypotheses(topic: str) -> list[dict]:
             "falsified_by": "Controlled studies show no target change, no dose-response, or no CNS/motor-neuron pathway engagement.",
         },
     ]
+
+
+def human_stratum_queries(topic: str) -> list[str]:
+    """Bounded, outcome-aware human strata for drug/microbiome questions.
+    No hand-selected papers or expected benchmark answers are seeded.
+    """
+    intent=build_intent(topic)
+    entities={e["canonical"]:e for e in intent.primary_entities}
+    if "gut microbiota" not in entities or len(entities)!=2:return []
+    normalized=_norm(topic)
+    if re.search(r"\b(mouse|mice|murine|rats?|rodent|in vitro)\b",normalized) and not re.search(r"\b(human|patients?|clinical)\b",normalized):
+        return []
+    intervention=next(e for k,e in entities.items() if k!="gut microbiota")
+    aliases=[a for a in intervention["aliases"][:3] if len(a)>=4]
+    if not aliases:return []
+    body="("+" OR ".join(f'BODY:"{x}"' for x in aliases)+")"
+    normal="("+" OR ".join(f'"{x}"' for x in aliases)+")"
+    outcome='("gut microbiome" OR "gut microbiota" OR "intestinal microbiota" OR "microbiome")'
+    design='(cohort OR observational OR participants OR "cross-sectional" OR prenatal OR childhood)'
+    return [f"{normal} AND {outcome} AND {design}",
+            f'{body} AND (TITLE_ABS:microbiome OR TITLE_ABS:microbiota) AND (TITLE_ABS:cohort OR TITLE_ABS:human OR TITLE_ABS:medication) AND OPEN_ACCESS:y']

@@ -37,7 +37,8 @@ COPY --from=builder /install /usr/local
 # Install Playwright browsers in a dependency-only layer so source edits do
 # not force a several-hundred-megabyte browser download on every rebuild.
 RUN pip install --no-cache-dir playwright && \
-    playwright install chromium --with-deps 2>/dev/null || true
+    PLAYWRIGHT_BROWSERS_PATH=/home/behive/.cache/ms-playwright playwright install chromium --with-deps && \
+    chown -R behive:behive /home/behive/.cache
 
 # Copy and install the application after stable runtime dependencies.
 COPY . .

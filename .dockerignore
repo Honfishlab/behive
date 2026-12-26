@@ -11,3 +11,22 @@ venv/
 *.cast
 *.gif
 demo.gif
+
+# Never bake local research or workstation state into application images
+.env.*
+!.env.example
+.hermes/
+.pytest_cache/
+hive-reports/
+data/
+backups/
+*.log
+*.pid
+*.db
+*.sqlite*
+*.duckdb
+*.dump
+*.key
+*.pem
+*credentials*
+*secret*

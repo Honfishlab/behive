@@ -43,6 +43,56 @@ def _deterministic_passages(topic: str, title: str, text: str, limit: int = 2) -
     return candidates[:limit]
 
 
+def _verbatim_span(candidate: str,text: str) -> str:
+    """Return source's original characters; tolerate whitespace only, not paraphrase."""
+    candidate=str(candidate or "").strip()
+    if len(candidate)<20:return ""
+    hit=text.casefold().find(candidate.casefold())
+    if hit>=0:return text[hit:hit+len(candidate)]
+    words=candidate.split()
+    match=re.search(r"\s+".join(map(re.escape,words)),text,re.I) if words else None
+    return match[0] if match else ""
+
+
+def _ranked_passages(topic: str,title: str,body: str,limit: int=8) -> list[str]:
+    """Retrieve exact empirical passages across the full document, not only its beginning."""
+    candidates=[]
+    for m in re.finditer(r"(?:[^.!?\n]|[.!?](?!\s|$))+(?:[.!?](?=\s|$)|$)",body):
+        quote=m[0].strip()
+        if not 45<=len(quote)<=700 or not _EMPIRICAL_CUES.search(quote) or quote.count(";")>4:continue
+        if re.search(r"\b(copyright|all rights reserved|references|doi:|www\.)\b",quote,re.I):continue
+        relevance=assess_relevance(topic,title,quote)
+        # This is a source already admitted as relevant. A measured outcome
+        # may use a bacterial species name rather than repeat "microbiome".
+        # Keep it as a candidate, not a direct answer; the reviewer decides.
+        if not relevance["accepted"] and not relevance["entity_hits"]:continue
+        outcome_cues=bool(re.search(r"\b(diversity|abundance|composition|microbi|metabol|colony|growth|significant|compared|control)",quote,re.I))
+        factual=bool(re.search(r"\b(we found|we observed|showed|was associated|increased|decreased|reduced|significant|compared|between)\b",quote,re.I))
+        # Prefer measured result statements and complete concepts; title-only hits remain candidates.
+        selfmatch=assess_relevance(topic,quote,"")["accepted"]
+        rank=2*int(selfmatch)+int(outcome_cues)+int(factual)+relevance["score"]
+        if not outcome_cues:continue
+        candidates.append((rank,quote))
+    seen=set(); output=[]
+    for _,q in sorted(candidates,key=lambda x:x[0],reverse=True):
+        key=re.sub(r"\s+"," ",q).lower()
+        if key in seen:continue
+        seen.add(key);output.append(q)
+        if len(output)>=limit:break
+    return output
+
+
+def candidate_confidence(value) -> float:
+    """Model adjectives or malformed numbers cannot abort evidence extraction."""
+    try:
+        import math
+        n=float(value)
+        if not math.isfinite(n):return .40
+        return max(.35,min(.78,n))
+    except (ValueError,TypeError,OverflowError):
+        return .40
+
+
 def _parse(value: str) -> list[dict]:
     try:
         data = json.loads(value)
@@ -54,7 +104,7 @@ def _parse(value: str) -> list[dict]:
     return data if isinstance(data, list) else []
 
 
-def extract_mission_claims(mission_id: str, limit: int = 30) -> int:
+def extract_mission_claims(mission_id: str, limit: int = 30, study_keys: set[str] | None = None) -> int:
     """Extract claims only when an exact source passage supports them."""
     with connect() as db:
         ensure_schema(db)
@@ -62,40 +112,40 @@ def extract_mission_claims(mission_id: str, limit: int = 30) -> int:
         if not topic_row:
             return 0
         topic = topic_row[0]
-        rows = db.execute(
-            "SELECT c.url,c.title,c.raw_text,c.harvest_method,COALESCE(s.evidence_tier,9),"
-            "COALESCE(s.verification_status,''),COALESCE(s.is_primary,FALSE) "
-            "FROM hive_content c LEFT JOIN hive_sources s ON s.mission_id=c.mission_id AND s.url=c.url "
-            "WHERE c.mission_id=? AND c.word_count>=40 "
-            "AND COALESCE(c.harvest_method,'') NOT IN ('snippet_fallback','web_httpx_error') "
-            "ORDER BY COALESCE(s.score_relevance,0) DESC,COALESCE(s.evidence_tier,9),"
-            "c.quality_score DESC,c.word_count DESC LIMIT ?", [mission_id, limit]
-        ).fetchall()
-        docs = [row for row in rows if assess_relevance(topic, row[1] or "", row[2] or "")["accepted"]]
+        from behive.engine.study_registry import select_documents, document_window
+        studies=select_documents(db,mission_id,limit)
+        if study_keys is not None: studies=[d for d in studies if d["study_key"] in study_keys or set(d["aliases"]) & study_keys]
+        docs=[(d["url"],d["title"],d["text"],d["method"],d["tier"],
+               d["registry_verified"],d["primary"],d["study_key"],d["level"],d["provenance"]) for d in studies]
+        db.commit()
         if not docs:
             record(mission_id, "extract", "corpus", "failed", reason="no relevant documents after admission", db=db)
             db.commit()
             return 0
 
         saved = 0
-        for offset in range(0, len(docs), 8):
-            batch = docs[offset:offset + 8]
-            source_text = "\n\n".join(
-                f"SOURCE {i+1}\nURL: {doc[0]}\nTITLE: {doc[1] or ''}\nTEXT:\n{(doc[2] or '')[:6500]}"
-                for i, doc in enumerate(batch)
-            )
-            prompt = f"""Research intent: {topic}
-
-Extract only findings directly supported by the supplied source text. Return JSON with a claims array.
-Each claim requires: claim, source_index, exact_quote, locator, limitation, confidence, direct_support.
-The exact_quote must be copied verbatim from that source and must entail the complete claim. Do not infer
-a disease, intervention, population, or outcome absent from the quote. Return an empty array when support
-is only topical or indirect. Maximum 8 claims.
-
+        for offset in range(0, len(docs), 3):
+            if saved>=12:break
+            batch = docs[offset:offset + 3]
+            passages=[_ranked_passages(topic,d[1] or "",d[2],8) for d in batch]
+            source_text="\n\n".join(
+                f"SOURCE {i+1}\nURL: {doc[0]}\nTITLE: {doc[1] or ''}\nSTUDY: {doc[7]} / {doc[8]}\n"
+                + "\n".join(f"PASSAGE {j+1}: {q}" for j,q in enumerate(passages[i]))
+                + "\nCONTEXT:\n"+document_window(doc[2],4500)
+                for i,doc in enumerate(batch))
+            prompt=f"""Research intent: {topic}
+Select source-reported empirical observations relevant to the subject. The subsequent reviewer decides
+whether they answer the precise question, so retain useful background and contrasting evidence, but
+do not invent or infer outcomes. Animal, human, and culture observations must state the actual model.
+Return JSON with claims array. Each claim: claim, source_index, passage_index (1-based), exact_quote,
+locator, limitation, confidence, direct_support (true means the passage directly supports the *claim*,
+not that it answers the whole question). Use one numbered exact source passage; if a method or dose
+is not present in that passage, don't add it to the claim. No causal interpretation or safety advice.
+Maximum 4 distinct measured observations across this batch; prefer real outcomes, not introductory background.
 {source_text}"""
             llm_failed = False
             try:
-                items = _parse(complete(prompt, stage="process", max_tokens=2200,
+                items = _parse(complete(prompt, stage="process", max_tokens=2400,
                                         temperature=0, json_mode=True))
             except Exception as exc:
                 record(mission_id, "extract", "batch", "failed", reason=str(exc),
@@ -124,7 +174,17 @@ is only topical or indirect. Maximum 8 claims.
                                reason="verbatim empirical excerpt awaiting entailment review",
                                details=item["relevance"], db=db)
                 continue
+            chosen_sources={i.get("source_index") for i in items if isinstance(i,dict) and i.get("direct_support") is True}
+            # If the model returned no observation for a source, retain one exact
+            # empirical passage as a candidate for independent citation and quality review.
+            if not llm_failed:
+                for j,doc in enumerate(batch):
+                    if j+1 not in chosen_sources and passages[j] and len(items)<5:
+                        items.append({"source_index":j+1,"passage_index":1,"claim":passages[j][0],
+                                      "exact_quote":passages[j][0],"confidence":.40,"direct_support":True,
+                                      "limitation":"Machine-selected verbatim candidate; requires citation and question-quality review"})
             for item in items:
+                if saved>=12:break
                 if not isinstance(item, dict) or item.get("direct_support") is not True:
                     continue
                 try:
@@ -135,15 +195,19 @@ is only topical or indirect. Maximum 8 claims.
                     continue
                 doc = batch[index]
                 claim = str(item.get("claim") or "").strip()
-                quote = str(item.get("exact_quote") or "").strip()
-                # Exact substring verification makes citations auditable and
-                # prevents plausible-looking paraphrases from becoming facts.
-                if not claim or len(quote) < 20 or quote.lower() not in (doc[2] or "").lower():
+                quote = _verbatim_span(str(item.get("exact_quote") or ""),doc[2] or "")
+                try:
+                    pi=int(item.get("passage_index") or 0)-1
+                    if not quote and 0<=pi<len(passages[index]):quote=passages[index][pi]
+                except (TypeError,ValueError):pass
+                # The copied source passage is never reconstructed from model prose.
+                if not claim or not quote:
+                    record(mission_id,"extract","candidate_claim","rejected",reason="No original source span",db=db)
                     continue
-                relevance = assess_relevance(topic, claim, quote)
-                if not relevance["accepted"]:
+                relevance = assess_relevance(topic, doc[1] or "", claim+" "+quote)
+                if not relevance["accepted"] and not relevance["entity_hits"]:
                     record(mission_id, "extract", "candidate_claim", "rejected",
-                           reason="claim failed mission relevance", details=relevance, db=db)
+                           reason="no mission entity in admitted source passage", details=relevance, db=db)
                     continue
                 duplicate = db.execute(
                     "SELECT 1 FROM hive_claims WHERE mission_id=? AND LOWER(claim)=LOWER(?) "
@@ -153,8 +217,9 @@ is only topical or indirect. Maximum 8 claims.
                     record(mission_id, "extract", "candidate_claim", "duplicate",
                            reason="equivalent active claim already exists", details=relevance, db=db)
                     continue
-                confidence = max(.35, min(.78, float(item.get("confidence") or .5)))
-                details = {"exact_quote": quote, "locator": item.get("locator") or "source text",
+                confidence = candidate_confidence(item.get("confidence"))
+                details = {"study_key":doc[7],"material_level":doc[8],"extractor_confidence_unvalidated":str(item.get("confidence"))[:30],
+                           "exact_quote": quote, "locator": item.get("locator") or "source text",
                            "limitation": item.get("limitation") or "", "direct_support": True,
                            "relevance": relevance}
                 inserted = db.execute(
@@ -175,6 +240,9 @@ is only topical or indirect. Maximum 8 claims.
                 record(mission_id, "extract", "claim", "admitted", item_id=str(claim_id),
                        reason="exact passage verified", details=relevance, db=db)
                 saved += 1
+            record(mission_id,"extract","batch","completed",reason="Passage candidate extraction",
+                   details={"selected_passages":sum(map(len,passages)),"model_candidates":len(items),"saved_so_far":saved},db=db)
+            db.commit()
         db.execute("UPDATE hive_missions SET sources_processed=?,total_facts=?,process_done_at=NOW() WHERE id=?",
                    [len(docs), saved, mission_id])
         db.commit()

@@ -207,6 +207,25 @@ def _parse_architecture(raw: str, max_depth: int, max_questions: int) -> dict:
             "questions": nodes}
 
 
+@router.get("/{project_id}/question-architect/draft")
+def latest_question_architecture(project_id: str):
+    """Recover a saved, unapplied draft after a disconnect or browser timeout."""
+    with _db() as conn, conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('hive_question_architectures')")
+        if not cur.fetchone()[0]:
+            return {"draft": None}
+        cur.execute(
+            "SELECT id,brain_dump,architecture,created_at FROM hive_question_architectures "
+            "WHERE project_id=%s AND status='draft' ORDER BY created_at DESC LIMIT 1",
+            (project_id,),
+        )
+        row = cur.fetchone()
+    if not row:
+        return {"draft": None}
+    return {"draft": {"id": row[0], "project_id": project_id, "brain_dump": row[1],
+                      "architecture": row[2], "created_at": row[3], "status": "draft"}}
+
+
 @router.post("/{project_id}/question-architect")
 def architect_questions(project_id: str, payload: QuestionArchitectRequest):
     """Turn an unstructured subject dump into an evidence-oriented research question tree."""
@@ -238,12 +257,21 @@ searchable questions at depth 2 or 3. Do not place every question directly under
 It must deliberately cover these research functions where relevant:
 1 descriptive baseline, 2 causal mechanisms, 3 comparisons/segmentation, 4 counterevidence and alternative explanations,
 5 impacts/scenarios, 6 evidence quality/data validation. Each leaf must be independently searchable and answerable.
-Evidence targets should normally require 3 independent full-text sources including 1 primary source.
-Do not answer the questions. Do not invent facts. Return JSON only."""
-    raw = complete(prompt, stage="scout", system="You are BeHive's Question Architect, expert in research decomposition and falsifiable inquiry.",
-                   max_tokens=5000, temperature=0.2, json_mode=True)
+Keep every field concise: questions under 25 words, rationale and search_strategy each under 12 words.
+Use sequential IDs q1, q2, etc.; use earlier parent IDs only. Include all requested relevant branches.
+Evidence targets require 3 independent full-text sources including 1 primary source by default; omit repeated boilerplate from evidence_target (the application adds it).
+Limit scope to 2 short sentences, assumptions and reframing_notes to at most 3 short entries each.
+Do not answer the questions. Do not invent facts. Return compact JSON only."""
+    from behive.engine.spark_inference import SparkUnavailable
+    try:
+        raw = complete(prompt, stage="scout", system="You are BeHive's Question Architect, expert in research decomposition and falsifiable inquiry.",
+                       max_tokens=5000, temperature=0.2, json_mode=True, spark_timeout=360)
+    except SparkUnavailable as exc:
+        raise HTTPException(503, f"Spark could not finish question design: {exc}. No cloud fallback was used.") from exc
     try:
         architecture = _parse_architecture(raw, payload.max_depth, payload.max_questions)
+        if not architecture["questions"]:
+            raise ValueError("AI returned no usable research questions")
     except Exception as exc:
         raise HTTPException(502, f"Could not structure the AI question tree: {exc}")
     architecture_id = _id("architecture", architecture["root_question"])

@@ -250,7 +250,7 @@ import urllib.request as _urllib_request
 
 SGLANG_URL        = os.environ.get("BEHIVE_SGLANG_URL", "http://localhost:8002/v1/chat/completions")
 SGLANG_MODEL      = "Qwen2.5-7B-Instruct"
-MAX_LLM_CALLS     = 40   # SGLang continuous batching — 40 parallel bez problemu
+MAX_LLM_CALLS     = 4   # SGLang continuous batching — 40 parallel bez problemu
 
 class SGLangClient:
     """HTTP client for SGLang OpenAI-compatible API. Falls back to behive.engine.llm."""
@@ -263,6 +263,10 @@ class SGLangClient:
         max_tokens: int = 1024,
     ) -> str:
         """Invoke a single bee operation on content."""
+        from behive.engine.spark_inference import cloud_authorized
+        if not cloud_authorized():
+            from behive.engine.llm import complete
+            return complete(prompt, stage="process", system=system_prompt or "", max_tokens=max_tokens, temperature=0.1)
         # Try SGLang first if available
         if self.is_available():
             return self._invoke_sglang(prompt, system_prompt, model, max_tokens)
@@ -289,6 +293,10 @@ class SGLangClient:
         max_tokens: int = 1024,
     ) -> str:
         """Direct SGLang HTTP call."""
+        from behive.engine.spark_inference import cloud_authorized
+        if not cloud_authorized():
+            from behive.engine.llm import complete
+            return complete(prompt, stage="process", system=system_prompt or "", max_tokens=max_tokens, temperature=0.1)
         messages = []
         if system_prompt:
             messages.append({"role": "system", "content": system_prompt})
@@ -330,6 +338,9 @@ class SGLangClient:
 
     def is_available(self) -> bool:
         """Quick health check — cached, re-checked every 30s."""
+        from behive.engine.spark_inference import cloud_authorized, inference_status
+        if not cloud_authorized():
+            return inference_status()["ready"]
         import time as _t
         now = _t.time()
         if now - self._last_check < 30:

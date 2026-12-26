@@ -340,16 +340,22 @@ Do NOT wrap in markdown fences. Start directly with {{"""
         return "".join(b.get("text","") for b in resp_body.get("content",[]) if b.get("type") == "text")
 
     start = time.time()
-    active_model = QUEEN_MODEL
-    try:
-        text = _invoke_model_agentic(QUEEN_MODEL)
-        if not text.strip():
-            raise ValueError("Empty response from primary model")
-    except Exception as e:
-        print(f"[Queen] ⚠️  Primary model ({QUEEN_MODEL}) failed: {e}")
-        print(f"[Queen] 🔄 Falling back to {QUEEN_MODEL_FALLBACK}...")
-        active_model = QUEEN_MODEL_FALLBACK
-        text = _invoke_model_agentic(QUEEN_MODEL_FALLBACK)
+    from behive.engine.spark_inference import cloud_authorized, spark_model
+    if not cloud_authorized():
+        from behive.engine.llm import complete
+        active_model = spark_model()
+        text = complete(user_message, stage='synth', system=system_prompt, max_tokens=8000, json_mode=True)
+    else:
+        active_model = QUEEN_MODEL
+        try:
+            text = _invoke_model_agentic(QUEEN_MODEL)
+            if not text.strip():
+                raise ValueError("Empty response from primary model")
+        except Exception as e:
+            print(f"[Queen] ⚠️  Primary model ({QUEEN_MODEL}) failed: {e}")
+            print(f"[Queen] 🔄 Falling back to {QUEEN_MODEL_FALLBACK}...")
+            active_model = QUEEN_MODEL_FALLBACK
+            text = _invoke_model_agentic(QUEEN_MODEL_FALLBACK)
     elapsed = time.time() - start
 
     if verbose:
@@ -773,11 +779,12 @@ def main():
             else:
                 raise
     from botocore.config import Config as BotoConfig
+    from behive.engine.spark_inference import cloud_authorized
     bedrock = boto3.client(
         "bedrock-runtime",
         region_name=BEDROCK_REGION,
         config=BotoConfig(read_timeout=180, connect_timeout=30, retries={"max_attempts": 3}),
-    )
+    ) if cloud_authorized() else None
 
     # Get mission topic if query not provided
     query = args.query

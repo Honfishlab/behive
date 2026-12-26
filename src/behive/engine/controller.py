@@ -275,7 +275,7 @@ def _sync_branches(db, mission_id: str) -> int:
             "UPDATE hive_research_branches b SET status='satisfied',updated_at=NOW() "
             "FROM hive_questions q WHERE b.mission_id=? AND b.subject_type='question' "
             "AND b.subject_id=q.id AND q.project_id=? "
-            "AND q.status IN ('evidence_found','covered','answered','paused','archived')",
+            "AND (q.status IN ('evidence_found','covered','answered','paused','archived') OR (q.status='evidence_boundary' AND q.evidence_completeness->>'quality_review_version'='study-evidence-v1'))",
             [mission_id, project_id],
         )
         db.execute(
@@ -291,6 +291,7 @@ def _sync_branches(db, mission_id: str) -> int:
     questions = db.execute(
         "SELECT id,question,priority,confidence,status,kind FROM hive_questions WHERE project_id=? "
         "AND status IN ('open','queued','researching','blocked','evidence_boundary') "
+        "AND NOT (status='evidence_boundary' AND COALESCE(evidence_completeness->>'quality_review_version','')='study-evidence-v1') "
         "ORDER BY priority DESC,depth,id",
         [project_id],
     ).fetchall() if project_id else []
@@ -377,6 +378,9 @@ def _score_question(db, question_id: str, mission_id: str | None) -> dict:
             "SELECT id FROM hive_missions WHERE project_id=? AND question_id=? "
             "AND status IN ('done','insufficient') ORDER BY created_at", [link[0],link[1]]
         ).fetchall()] or mission_ids
+    from behive.engine.research_quality import quality_question_score
+    quality=quality_question_score(db,mission_ids)
+    if quality is not None:return quality
     rows = db.execute(
         "SELECT integrity_status,source_url,COALESCE(quality_details,'{}'::jsonb),"
         "COALESCE(integrity_details,'{}'::jsonb),COALESCE(claim_type,''),COALESCE(evidence,'') "
@@ -428,7 +432,8 @@ def _propagate_question_state(db, question_id: str) -> None:
         own_status,own_confidence,own_details = own if own else ('open',0,{})
         intrinsic=float((own_details or {}).get('score',0) or 0)
         if covered == len(rows): parent_status='covered'
-        elif own_status in ('evidence_found','covered','answered','evidence_boundary'): parent_status=own_status
+        elif own_status in ('covered','answered'): parent_status='evidence_found'
+        elif own_status in ('evidence_found','evidence_boundary'): parent_status=own_status
         elif intrinsic>0: parent_status='evidence_found'
         elif active: parent_status='researching'
         elif covered: parent_status='evidence_found'
@@ -489,7 +494,7 @@ def finalize_question_mission(mission_id: str) -> dict:
     db.execute(
         "INSERT INTO hive_findings (project_id,question_id,claim_id,source_url,summary,confidence,novelty,status) "
         "SELECT ?,?,c.id,c.source_url,c.claim,c.confidence,COALESCE(c.quality_score,.5),'supported' "
-        "FROM hive_claims c WHERE c.mission_id=? AND COALESCE(c.is_garbage,FALSE)=FALSE "
+        "FROM hive_claims c WHERE c.mission_id=? AND c.integrity_status='supported' AND COALESCE(c.is_garbage,FALSE)=FALSE "
         "AND NOT EXISTS (SELECT 1 FROM hive_findings f WHERE f.question_id=? AND f.claim_id=c.id)",
         [project_id, question_id, mission_id, question_id],
     )
@@ -503,6 +508,9 @@ def finalize_question_mission(mission_id: str) -> dict:
     )
     _propagate_question_state(db, question_id)
     db.commit(); db.close()
+    if completeness.get("quality_review_version")=="study-evidence-v1":
+        from behive.engine.research_quality import consolidate_project
+        consolidate_project(project_id)
 
     # Findings become bounded, typed research paths. Continuous policy promotes
     # only the highest-value paths into executable question-tree branches.
@@ -523,6 +531,10 @@ def finalize_question_mission(mission_id: str) -> dict:
 
 def _expand_residual_unknowns(db, project_id: str, question_id: str, question: str, completeness: dict) -> int:
     """Turn explicit evidence deficits into bounded, researchable child probes."""
+    if completeness.get("quality_review_version")=="study-evidence-v1":
+        # The next action must add a new evidence type or be explicitly approved.
+        # Keep evidence deficits in the report rather than creating repeat-search branches.
+        return 0
     policy_row = db.execute("SELECT agent_policy FROM hive_projects WHERE id=?", [project_id]).fetchone()
     policy = policy_row[0] if policy_row and policy_row[0] else {}
     depth_row = db.execute("SELECT depth FROM hive_questions WHERE id=?", [question_id]).fetchone()
@@ -560,6 +572,8 @@ def _research_question(mission_id: str, branch_id: str, action_id: int) -> dict:
         db.close()
         raise RuntimeError("Question branch is no longer available")
     question_id, question, project_id = row
+    from behive.engine.spark_inference import cloud_authorized
+    depth, scale = (4, 80) if cloud_authorized() else (1, 10)
     child_id = f"question_action_{action_id}"
     existing = db.execute(
         "SELECT status,(SELECT COUNT(*) FROM hive_claims WHERE mission_id=?) FROM hive_missions WHERE id=?",
@@ -572,7 +586,7 @@ def _research_question(mission_id: str, branch_id: str, action_id: int) -> dict:
     db.execute(
         "INSERT INTO hive_missions (id,topic,status,phase,config,project_id,question_id,created_at) "
         "VALUES (?,?,'queued','queued',?::jsonb,?,?,NOW()) ON CONFLICT (id) DO NOTHING",
-        [child_id, question, json.dumps({"depth": 4, "scale": 80, "parent_mission": mission_id}),
+        [child_id, question, json.dumps({"depth": depth, "scale": scale, "parent_mission": mission_id}),
          project_id, question_id],
     )
     db.execute("UPDATE hive_questions SET mission_id=?,status='researching',updated_at=NOW() WHERE id=?",
@@ -581,10 +595,12 @@ def _research_question(mission_id: str, branch_id: str, action_id: int) -> dict:
     db.close()
     env = {**os.environ, "BEHIVE_MISSION_ID": child_id, "PYTHONUNBUFFERED": "1",
            "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    if not cloud_authorized():
+        env["BEHIVE_COMPACT_REPORT"] = "1"
     proc = subprocess.run(
         [sys.executable, "-m", "behive.engine", "run", question, "--mission-id", child_id,
-         "--depth", "4", "--scale", "80", "--force"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=1800,
+         "--depth", str(depth), "--scale", str(scale), "--force"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, timeout=3600 if not cloud_authorized() else 1800,
     )
     from behive.engine.citation_auditor import audit_mission
     audit_result = audit_mission(child_id, 100, only_unaudited=True)
@@ -606,7 +622,7 @@ def _research_question(mission_id: str, branch_id: str, action_id: int) -> dict:
     db.execute(
         "INSERT INTO hive_findings (project_id,question_id,claim_id,source_url,summary,confidence,novelty,status) "
         "SELECT ?,?,c.id,c.source_url,c.claim,c.confidence,COALESCE(c.quality_score,.5),'supported' "
-        "FROM hive_claims c WHERE c.mission_id=? AND COALESCE(c.is_garbage,FALSE)=FALSE "
+        "FROM hive_claims c WHERE c.mission_id=? AND c.integrity_status='supported' AND COALESCE(c.is_garbage,FALSE)=FALSE "
         "AND NOT EXISTS (SELECT 1 FROM hive_findings f WHERE f.question_id=? AND f.claim_id=c.id)",
         [project_id, question_id, child_id, question_id],
     )
@@ -614,6 +630,9 @@ def _research_question(mission_id: str, branch_id: str, action_id: int) -> dict:
     _propagate_question_state(db, question_id)
     db.commit()
     db.close()
+    if completeness.get("quality_review_version")=="study-evidence-v1":
+        from behive.engine.research_quality import consolidate_project
+        consolidate_project(project_id)
     from behive.engine.discovery_paths import sync_path_states
     sync_path_states(project_id)
     if proc.returncode != 0:
@@ -729,7 +748,7 @@ def reconcile(mission_id: str, trigger: str = "controller") -> dict:
             "before": before, "after": after}
 
 
-def _run_next_action_locked(mission_id: str, trigger: str = "continuous") -> dict:
+def _run_next_action_locked(mission_id: str, trigger: str = "continuous", question_ids: list[str] | None = None) -> dict:
     """Claim and execute an action while the caller owns the mission lease."""
     reconcile_result = reconcile(mission_id, trigger)
     db = connect(); ensure_schema(db)
@@ -738,8 +757,11 @@ def _run_next_action_locked(mission_id: str, trigger: str = "continuous") -> dic
            FROM hive_research_actions a
            WHERE a.mission_id=? AND a.status IN ('queued','retrying')
              AND (a.next_attempt_at IS NULL OR a.next_attempt_at<=NOW())
+             AND (? OR (a.action_type='research_question' AND EXISTS (
+                 SELECT 1 FROM hive_research_branches b WHERE b.id=a.branch_id
+                 AND b.subject_type='question' AND b.subject_id=ANY(?))))
            ORDER BY (a.score + LEAST(.5,EXTRACT(EPOCH FROM (NOW()-a.queued_at))/3600*.03)) DESC,
-                    a.queued_at LIMIT 1 FOR UPDATE SKIP LOCKED""", [mission_id]
+                    a.queued_at LIMIT 1 FOR UPDATE SKIP LOCKED""", [mission_id, question_ids is None, question_ids or []]
     ).fetchone()
     if not row:
         db.close(); return {**reconcile_result, "status": "idle", "reason": "No actionable branch"}
@@ -798,7 +820,7 @@ def _run_next_action_locked(mission_id: str, trigger: str = "continuous") -> dic
         raise
 
 
-def run_next_action(mission_id: str, trigger: str = "continuous") -> dict:
+def run_next_action(mission_id: str, trigger: str = "continuous", question_ids: list[str] | None = None) -> dict:
     """Execute at most one action across every Behive server sharing PostgreSQL."""
     anchor_db = connect()
     mission_id = _controller_anchor(anchor_db, mission_id)
@@ -812,7 +834,7 @@ def run_next_action(mission_id: str, trigger: str = "continuous") -> dict:
         return {"mission_id": mission_id, "status": "busy",
                 "reason": "Another Behive server owns this mission's controller lease"}
     try:
-        return _run_next_action_locked(mission_id, trigger)
+        return _run_next_action_locked(mission_id, trigger, question_ids) if question_ids is not None else _run_next_action_locked(mission_id, trigger)
     finally:
         try:
             lease_db.execute("SELECT pg_advisory_unlock(hashtextextended(?,0))",

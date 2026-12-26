@@ -346,7 +346,9 @@ class HarvesterBee:
     """Content harvester — fetches, extracts, and scores web content."""
     def __init__(self, mission_id: str, workers: int = DEFAULT_WORKERS):
         self.mission_id = mission_id
-        self.workers = workers
+        from behive.engine.spark_inference import cloud_authorized
+        self._local_mode = not cloud_authorized()
+        self.workers = min(workers, 2) if self._local_mode else workers
         # READ-ONLY connection — held for the entire run, never blocks writers
         self.con = _get_db_connection(read_only=True)
         self.results: list[dict] = []
@@ -458,6 +460,8 @@ class HarvesterBee:
         elif len(sources) < 20:
             adaptive_workers = max(adaptive_workers - 1, 2)   # scale down for małych
 
+        if self._local_mode:
+            adaptive_workers = min(adaptive_workers, 2)
         worker_tasks = [
             asyncio.create_task(self._worker(queue, i))
             for i in range(adaptive_workers)
@@ -991,8 +995,8 @@ class HarvesterBee:
                   AND score_total >= 15
                 ORDER BY COALESCE(evidence_tier, 9) ASC, score_authority DESC NULLS LAST,
                          score_total DESC NULLS LAST
-                LIMIT 300
-            """, [self.mission_id]).fetchall()
+                LIMIT ?
+            """, [self.mission_id, 40 if self._local_mode else 300]).fetchall()
             if not rows:
                 # Fallback — relaxed thresholds if nothing passes
                 log.warning("No sources passed relevance filter — falling back to top-100 by score_total")
@@ -1003,8 +1007,8 @@ class HarvesterBee:
                       AND status IN ('pending', 'scouted')
                     ORDER BY COALESCE(evidence_tier, 9) ASC, score_authority DESC NULLS LAST,
                              score_total DESC NULLS LAST
-                    LIMIT 100
-                """, [self.mission_id]).fetchall()
+                    LIMIT ?
+                """, [self.mission_id, 40 if self._local_mode else 100]).fetchall()
             cols = ["source_id", "url", "source_type", "score_total", "score_relevance"]
             return [dict(zip(cols, r)) for r in rows]
         except Exception as exc:

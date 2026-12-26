@@ -787,3 +787,27 @@ MIT — use it, fork it, ship it, sell it.
 <p align="center">
   <sub>Built by <a href="https://qa10.io">QA10</a> · Structured knowledge, not text soup.</sub>
 </p>
+
+### Spark-only inference (default)
+
+BeHive uses a configured private DGX Spark vLLM endpoint (example: `http://127.0.0.1:8001/v1` for same-host inference; set your private LAN address when using a separate host)
+with model `nvidia/Qwen3.6-35B-A3B-NVFP4`. Set `BEHIVE_SPARK_URL` and
+`BEHIVE_SPARK_MODEL` if the private endpoint changes. The UI checks
+`/health/llm` on startup and every 30 seconds, new research requests are
+rejected while the model is offline, and continuous scheduling waits. Existing
+research remains accessible; no automatic GPT or other cloud fallback occurs.
+Cloud inference is a separate owner-authorized mode: set both
+`BEHIVE_LLM_MODE=cloud` and `BEHIVE_ALLOW_CLOUD_LLM=1`, plus the desired
+`BEHIVE_MODEL` and provider credentials, only when intentionally authorizing
+paid inference. For Docker, also explicitly include `docker-compose.cloud.yml` with
+`docker compose -f docker-compose.yml -f docker-compose.cloud.yml up -d --build behive`.
+The standard Compose configuration does not inject any paid-provider keys. Reset
+to Spark mode afterwards and recreate with only the standard Compose file. Cloud embedding calls are also
+disabled by default; configure a compatible local embedding model separately
+before adding vectors to an existing index. No model or schema migration is
+performed by this switch.
+
+Rebuild/recreate the BeHive service after changing the configuration; do not
+delete the PostgreSQL volume. The Spark is not a public internet endpoint.
+
+For study identity, evidence-quality gates, and benchmark methodology, see [Evidence-quality research pipeline](docs/research-quality.md) and [Tylenol/microbiome benchmark](docs/benchmarks/tylenol-microbiome.md).

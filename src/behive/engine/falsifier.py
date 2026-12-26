@@ -151,13 +151,13 @@ def _ensure_tables(db: Any) -> None:
             year_context    VARCHAR,
             claim_a_id      VARCHAR,
             claim_a_text    VARCHAR,
-            value_a         DOUBLE,
+            value_a         DOUBLE PRECISION,
             unit_a          VARCHAR,
             claim_b_id      VARCHAR,
             claim_b_text    VARCHAR,
-            value_b         DOUBLE,
+            value_b         DOUBLE PRECISION,
             unit_b          VARCHAR,
-            divergence_pct  DOUBLE,
+            divergence_pct  DOUBLE PRECISION,
             resolution      VARCHAR,   -- NULL / REAL_CONFLICT / DIFFERENT_CONTEXT / METHODOLOGICAL
             resolver_notes  VARCHAR,
             resolved_at     TIMESTAMP,
@@ -368,6 +368,11 @@ def cross_source_corroboration(con: Any, mission_id: str) -> dict:
     # Detect whether doc_id column exists on hive_claims
     cols = {row[0].lower() for row in con.execute("DESCRIBE hive_claims").fetchall()}
     has_doc_id = "doc_id" in cols
+    passage_ids = set()
+    if "source_operation" in cols:
+        passage_ids = {r[0] for r in con.execute(
+            "SELECT id FROM hive_claims WHERE mission_id=? AND source_operation='passage_extractor'",
+            [mission_id]).fetchall()}
 
     if has_doc_id:
         # Full spec JOIN: hive_claims.doc_id → hive_content.id
@@ -447,7 +452,11 @@ def cross_source_corroboration(con: Any, mission_id: str) -> dict:
             orig_text  = claim_texts[idx]
             orig_conf  = confidences[idx]
 
-            if source_count >= 3:
+            if claim_ids[idx] in passage_ids:
+                # Fuzzy overlap is not independent replication. Preserve existing audit and confidence.
+                new_conf, new_verif, new_text = orig_conf, verified[idx], orig_text
+                stats["single_source"] += 1
+            elif source_count >= 3:
                 new_conf   = min(0.95, orig_conf * 1.3)
                 new_verif  = True
                 new_text   = orig_text  # no prefix change
@@ -738,8 +747,11 @@ class ConflictResolver:
         self._client = self._init_client()
 
     def _init_client(self):
-        # Try local SGLang proxy first (port 8766), fallback to Bedrock direct
+        from behive.engine.spark_inference import cloud_authorized
+        # The legacy proxy may bill a cloud provider; never use it in Spark mode.
         try:
+            if not cloud_authorized():
+                raise RuntimeError("Legacy proxy disabled in Spark mode")
             import urllib.request as _ur
             _ur.urlopen("http://127.0.0.1:8766/health", timeout=2)
             from openai import OpenAI
@@ -1189,6 +1201,8 @@ def main():
     if mission_id:
         result = run_falsification_for_mission(mission_id, resolve=resolve, dry_run=dry_run)
         print(f"\n✅ {result}")
+        if result.get("error"):
+            raise SystemExit(1)
         if args.report:
             print(get_falsification_report(mission_id))
         return

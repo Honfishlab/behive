@@ -218,7 +218,13 @@ def _check_env():
     """Check that necessary environment variables are set. Exit with helpful message if critical deps missing."""
     issues = []
 
-    # Check LLM key
+    from behive.engine.spark_inference import cloud_authorized, inference_status
+    # Spark needs no cloud key, but must pass a model readiness check.
+    if not cloud_authorized():
+        status = inference_status()
+        if not status["ready"]:
+            issues.append(("LLM", status["detail"]))
+    # Check LLM key only for explicitly authorized cloud mode.
     has_key = any(os.environ.get(k) for k in [
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
@@ -227,7 +233,7 @@ def _check_env():
         "AWS_ACCESS_KEY_ID",  # Bedrock
         "BEHIVE_MODEL",  # litellm model string (implies key is set)
     ])
-    if not has_key:
+    if cloud_authorized() and not has_key:
         issues.append(("LLM", "No LLM API key found. Set one of: ANTHROPIC_API_KEY, OPENAI_API_KEY, GROQ_API_KEY, or AWS credentials."))
 
     # Check DB connectivity

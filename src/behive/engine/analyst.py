@@ -38,13 +38,18 @@ def _json(text: str) -> dict:
 
 def analyze_mission(mission_id: str) -> dict:
     """Build comparative analysis while keeping sourced facts and deductions distinct."""
+    with connect(read_only=True) as con:
+        saved=con.execute("SELECT quality_metrics FROM hive_missions WHERE id=?",[mission_id]).fetchone()
+        if saved and (saved[0] or {}).get("quality_review_version")=="study-evidence-v1":
+            existing=con.execute("SELECT analysis FROM hive_analysis WHERE mission_id=?",[mission_id]).fetchone()
+            if existing:return existing[0]
     quarantine_irrelevant_claims(mission_id)
     with connect(read_only=True) as con:
         mission = con.execute("SELECT topic FROM hive_missions WHERE id=?", [mission_id]).fetchone()
         if not mission:
             raise ValueError(f"Mission {mission_id} not found")
         claims = con.execute(
-            "SELECT claim,evidence,source_url,confidence,quality_score,verified FROM hive_claims "
+            "SELECT claim,evidence,source_url,confidence,quality_score,verified,integrity_status FROM hive_claims "
             "WHERE mission_id=? AND (is_garbage=FALSE OR is_garbage IS NULL) ORDER BY quality_score DESC LIMIT 100",
             [mission_id],
         ).fetchall()
@@ -56,12 +61,12 @@ def analyze_mission(mission_id: str) -> dict:
         raise RuntimeError("Analyst requires at least one finding")
 
     unique_urls = {row[2] for row in claims if row[2]}
-    full_text_sources = sum(1 for row in docs if row[5] != 'snippet_fallback' and len(row[3] or '') >= 500)
+    full_text_sources = sum(1 for row in docs if not any(x in str(row[5] or '').lower() for x in ('abstract','snippet','error')) and len((row[3] or '').split()) >= 500)
     readiness = ("sufficient" if len(unique_urls) >= 8 and full_text_sources >= 4
                  else "limited" if len(unique_urls) >= 3 and full_text_sources >= 1
                  else "insufficient")
     claim_text = "\n".join(
-        f"C{i+1} | confidence={float(c[3] or c[4] or 0):.2f} | verified={bool(c[5])} | url={c[2]}\n"
+        f"C{i+1} | confidence={float(c[3] or c[4] or 0):.2f} | independently_corroborated={bool(c[5])} | citation_integrity={c[6]} | url={c[2]}\n"
         f"claim={c[0]}\nevidence={c[1] or ''}" for i, c in enumerate(claims)
     )
     doc_text = "\n".join(
@@ -90,27 +95,31 @@ CLAIMS
 
 SOURCE MATERIAL
 {doc_text}"""
-    analysis = _json(complete(prompt, stage="synth", system=system, max_tokens=5000, temperature=0.15, json_mode=True))
+    analysis = _json(complete(prompt, stage="synth", system=system, max_tokens=3300, temperature=0.15, json_mode=True, spark_timeout=360))
+    if not isinstance(analysis.get("executive_assessment"), str) or not analysis["executive_assessment"].strip():
+        raise ValueError("Analyst returned no usable structured assessment")
     analysis["depth_status"] = readiness
     analysis["evidence_metrics"] = {
         "claims": len(claims), "cited_sources": len(unique_urls), "documents_reviewed": len(docs),
         "full_text_sources": full_text_sources, "generated_at": datetime.now(timezone.utc).isoformat(),
     }
-    analysis.setdefault("limitations", [])
+    if not isinstance(analysis.get("limitations"), list):
+        analysis["limitations"] = []
     for key in ("rankings", "mechanisms", "agreements", "contradictions", "scenarios", "deductions", "research_gaps"):
         if not isinstance(analysis.get(key), list):
             analysis[key] = []
+    valid_ids={f"C{i+1}" for i in range(len(claims))}
+    for key in ("rankings","mechanisms","agreements","contradictions","deductions"):
+        clean=[]
+        for item in analysis[key]:
+            ids=item.get("evidence_claim_ids",[]) if isinstance(item,dict) else []
+            if isinstance(ids,list) and ids and all(x in valid_ids for x in ids):clean.append(item)
+            else:analysis["limitations"].append(f"Unsupported {key} entry withheld: invalid or missing evidence IDs.")
+        analysis[key]=clean
     if not analysis["scenarios"]:
-        subjects = [r.get("subject") for r in analysis["rankings"][:3] if isinstance(r, dict) and r.get("subject")]
-        subject_text = ", ".join(subjects) or "the ranked product groups"
-        analysis["scenarios"] = [
-            {"name": "Baseline adoption", "trigger": "Current online-shopping adoption continues without a major step-change",
-             "expected_effects": [f"Gradual effects across {subject_text}"], "indicators": ["online sales share", "delivery volume"], "confidence": 0.25},
-            {"name": "Accelerated adoption", "trigger": "Faster automation, AI-assisted discovery, and fulfillment investment",
-             "expected_effects": [f"Earlier and larger effects across {subject_text}"], "indicators": ["automation investment", "conversion rates", "fulfillment cost"], "confidence": 0.2},
-            {"name": "Adoption constraint", "trigger": "Logistics costs, regulation, or consumer trust slow online-channel growth",
-             "expected_effects": [f"Delayed or uneven effects across {subject_text}"], "indicators": ["returns cost", "delivery margins", "consumer trust"], "confidence": 0.2},
-        ]
+        analysis["limitations"].append("No evidence-supported scenario could be generated.")
+    analysis["evidence_metrics"]["citation_supported_claims"] = sum(c[6]=="supported" for c in claims)
+    analysis["evidence_metrics"]["independently_corroborated_claims"] = sum(bool(c[5]) for c in claims)
     if full_text_sources == 0:
         analysis["limitations"].insert(0, "No full-text sources were available; analysis is based on low-confidence source summaries.")
 
@@ -128,9 +137,9 @@ SOURCE MATERIAL
         # visible summary synchronized with the recovered evidence.
         if claims and readiness in ("limited", "sufficient"):
             con.execute(
-                "UPDATE hive_missions SET status='done',phase='done',total_facts=?,synthesis=?,"
+                "UPDATE hive_missions SET status='done',phase='done',total_facts=?,synthesis=COALESCE(NULLIF(synthesis,''),?),"
                 "quality_metrics=(COALESCE(quality_metrics,'{}'::jsonb)-'outcome_code')||"
-                "jsonb_build_object('outcome','evidence_recovered','recovered_claims',?) WHERE id=?",
+                "jsonb_build_object('outcome','evidence_recovered','recovered_claims',?) WHERE id=? AND status='insufficient'",
                 [len(claims), str(analysis.get("executive_assessment") or "")[:12000], len(claims), mission_id],
             )
         for gap in analysis.get("research_gaps", [])[:10]:

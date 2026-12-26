@@ -194,6 +194,9 @@ def get_model_for_stage(stage: str) -> str:
     4. config.yaml default
     5. hardcoded default
     """
+    from behive.engine.spark_inference import cloud_authorized, spark_model
+    if not cloud_authorized():
+        return spark_model()
     # Env var per-stage (highest priority — useful for Docker/CI overrides)
     env_stage = os.environ.get(f"BEHIVE_MODEL_{stage.upper()}")
     if env_stage:

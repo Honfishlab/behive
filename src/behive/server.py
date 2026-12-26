@@ -139,6 +139,11 @@ async def _continuous_discovery_loop():
     await asyncio.sleep(15)
     while True:
         try:
+            from behive.engine.spark_inference import inference_status
+            llm_status = await asyncio.to_thread(inference_status)
+            if not llm_status["ready"]:
+                await asyncio.sleep(30)
+                continue
             from behive.engine.frontier import ensure_schema
             await asyncio.to_thread(ensure_schema)
             # Repair expired workers before the NOT EXISTS(running) eligibility
@@ -187,6 +192,9 @@ async def _continuous_discovery_loop():
 async def lifespan(app: FastAPI):
     """Application lifespan — check DB connectivity on startup."""
     print("BeHive API starting...")
+    from behive.engine.spark_inference import inference_status
+    llm_status = await asyncio.to_thread(inference_status)
+    print(f"BeHive inference: {llm_status['mode']} / {llm_status['detail']}")
     # Validate DB connection at startup (non-fatal — API still serves /health as degraded)
     try:
         conn = get_db()
@@ -334,7 +342,7 @@ class ResearchRequest(BaseModel):
     query: str = Field(default="", description="Research topic or question")
     topic: str = Field(default="", description="Alias for query (backward compat)")
     depth: int = Field(default=3, ge=1, le=5, description="1=quick, 3=standard, 5=deep")
-    scale: int = Field(default=200, ge=10, le=500, description="Max sources to scout")
+    scale: int = Field(default=30, ge=10, le=500, description="Maximum planned search tasks (engine cap 300)")
     force: bool = Field(True, description="Skip dedup check")
     project_id: str | None = Field(default=None, description="Owning living-research project")
     question_id: str | None = Field(default=None, description="Question-tree node that triggered this mission")
@@ -441,6 +449,13 @@ def _get_typed_entities_for_claim(cur, claim_text: str, mission_id: str) -> list
 
 # ─── 1. Health ────────────────────────────────────────────────────────────────
 
+@app.get("/health/llm")
+async def llm_health():
+    """Independent model readiness; database and browser remain available."""
+    from behive.engine.spark_inference import inference_status
+    return await asyncio.to_thread(inference_status)
+
+
 @app.get("/health", response_model=HealthResponse)
 async def health():
     try:
@@ -467,6 +482,10 @@ async def health():
 @app.post("/research", dependencies=[Depends(verify_auth)])
 async def start_research(req: ResearchRequest):
     """Start a new research mission. Returns job_id for polling."""
+    from behive.engine.spark_inference import inference_status
+    llm_status = await asyncio.to_thread(inference_status)
+    if not llm_status["ready"]:
+        raise HTTPException(status_code=503, detail=llm_status["detail"])
     if not req.effective_query:
         raise HTTPException(status_code=422, detail="Either 'query' or 'topic' must be provided")
     ts = str(int(time.time()))
@@ -493,13 +512,14 @@ async def start_research(req: ResearchRequest):
     except Exception as e:
         raise HTTPException(500, f"DB error: {e}")
 
-    asyncio.create_task(_run_pipeline(mission_id, req.effective_query, req.depth))
+    asyncio.create_task(_run_pipeline(mission_id, req.effective_query, req.depth, req.scale))
 
     return {
         "job_id": mission_id,
         "status": "running",
         "topic": req.effective_query,
         "depth": req.depth,
+        "scale": req.scale,
         "message": f"Research started. Poll GET /research/{mission_id}/status or stream GET /research/{mission_id}/events",
     }
 
@@ -539,13 +559,13 @@ async def research_status(mission_id: str):
         terminal = status in ("done", "insufficient", "error", "cancelled", "interrupted")
         checks = []
 
-        if runtime and runtime.get("last_output_at"):
+        if terminal:
+            heartbeat_state, heartbeat_detail = "pass", "Worker exited"
+            silent_seconds = None
+        elif runtime and runtime.get("last_output_at"):
             silent_seconds = max(0, int(time.time() - runtime["last_output_at"]))
             heartbeat_state = "pass" if silent_seconds <= 180 else "warn" if silent_seconds <= 600 else "fail"
             heartbeat_detail = f"Worker output {silent_seconds}s ago"
-        elif terminal:
-            heartbeat_state, heartbeat_detail = "pass", "Worker exited"
-            silent_seconds = None
         else:
             heartbeat_state = "unknown" if age_seconds <= 300 else "fail"
             heartbeat_detail = "No server heartbeat available" if age_seconds > 300 else "Heartbeat starting"
@@ -591,6 +611,7 @@ async def research_status(mission_id: str):
             "documents_so_far": content_count,
             "avg_quality": round(float(crow[1] or 0), 4),
             "diagnostics": diagnostics or {},
+            "plan_progress": runtime.get("plan_progress") if runtime else None,
             "watchdog": {"state": watchdog_state, "mission_age_seconds": age_seconds,
                          "run_age_seconds": run_age_seconds,
                          "silent_seconds": silent_seconds, "checks": checks},
@@ -636,6 +657,11 @@ async def recover_research(mission_id: str):
             "genuine_evidence_boundary": "scout",
         }
         stage = recovery_by_outcome.get(outcome_code) if insufficient else None
+        # A durable fallback exception is a recoverable extraction defect, not evidence absence.
+        cur.execute("SELECT event_type FROM hive_events WHERE mission_id=%s AND event_type IN ('fallback_error','quality_review_complete') ORDER BY ts DESC LIMIT 1",(mission_id,))
+        event=cur.fetchone()
+        if content and event and event[0]=='fallback_error':
+            stage="process"
         stage = stage or ("scout" if sources == 0 else "harvest" if content == 0 else "process" if claims == 0 else "synth" if synthesis_length < 100 else "done")
         if stage == "done":
             conn.close()
@@ -1856,7 +1882,7 @@ async def intelligence_stats():
 # PIPELINE RUNNER
 # ═══════════════════════════════════════════════════════════════════════════════
 
-async def _run_pipeline(mission_id: str, topic: str, depth: int):
+async def _run_pipeline(mission_id: str, topic: str, depth: int, scale: int = 30):
     """Run research pipeline as subprocess, stream progress via SSE events."""
     import sys
     
@@ -1867,7 +1893,7 @@ async def _run_pipeline(mission_id: str, topic: str, depth: int):
         _update_phase(mission_id, "queued")
     
     async with sem:
-        await _run_pipeline_inner(mission_id, topic, depth)
+        await _run_pipeline_inner(mission_id, topic, depth, scale)
 
 
 async def _run_recovery(mission_id: str, stage: str):
@@ -1887,7 +1913,7 @@ async def _run_recovery(mission_id: str, stage: str):
                            "--mission-id", mission_id, "--depth", str(config.get("depth", 3)),
                            "--scale", str(config.get("scale", 200)), "--force"]
         else:
-            worker_args = [sys.executable, "-m", "behive.engine", "resume", "--mission-id", mission_id]
+            worker_args = [sys.executable, "-m", "behive.engine", "process" if stage=="process" else "resume", "--mission-id", mission_id]
         proc = await asyncio.create_subprocess_exec(
             *worker_args,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
@@ -1940,6 +1966,9 @@ async def _run_recovery(mission_id: str, stage: str):
                  detail, mission_id),
             )
         conn.commit(); conn.close()
+        if proc.returncode==0:
+            from behive.engine.controller import finalize_question_mission
+            await asyncio.to_thread(finalize_question_mission,mission_id)
     except Exception as exc:
         _mission_runtime[mission_id]["error"] = str(exc)
         try:
@@ -2034,22 +2063,23 @@ async def _run_gap_deepening_inner(run_id: int, parent_id: str, gap_id: int, chi
         _gap_processes.pop(run_id, None)
 
 
-async def _run_pipeline_inner(mission_id: str, topic: str, depth: int):
+async def _run_pipeline_inner(mission_id: str, topic: str, depth: int, scale: int = 30):
     """Actual pipeline execution (called within semaphore)."""
     import sys
 
     try:
         _mission_runtime[mission_id] = {"started_at": time.time(), "last_output_at": time.time(),
                                         "phase": "starting", "returncode": None}
-        _emit_event(mission_id, "start", {"topic": topic, "status": "scout"})
+        _emit_event(mission_id, "start", {"topic": topic, "status": "planning", "scale": scale})
 
         conn = get_db()
         cur = conn.cursor()
-        cur.execute("UPDATE hive_missions SET status = 'running', phase = 'scout' WHERE id = %s", (mission_id,))
+        cur.execute("UPDATE hive_missions SET status = 'running', phase = 'planning' WHERE id = %s", (mission_id,))
         conn.commit()
         conn.close()
 
-        _emit_event(mission_id, "phase", {"phase": "scout", "event": "started"})
+        _mission_runtime[mission_id]["phase"] = "planning"
+        _emit_event(mission_id, "phase", {"phase": "planning", "event": "started", "scale": scale})
 
         # Run orchestrator as subprocess with line-buffered output for SSE
         proc = await asyncio.create_subprocess_exec(
@@ -2057,6 +2087,7 @@ async def _run_pipeline_inner(mission_id: str, topic: str, depth: int):
             "run", topic,
             "--mission-id", mission_id,
             "--depth", str(depth),
+            "--scale", str(scale),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
             env={**os.environ, "BEHIVE_MISSION_ID": mission_id, "PYTHONUNBUFFERED": "1",
@@ -2064,7 +2095,7 @@ async def _run_pipeline_inner(mission_id: str, topic: str, depth: int):
         )
 
         # Parse subprocess output for phase transitions and progress
-        current_phase = "scout"
+        current_phase = "planning"
         output_tail = []
         async for line in proc.stdout:
             text = line.decode(errors="replace").strip()
@@ -2072,7 +2103,22 @@ async def _run_pipeline_inner(mission_id: str, topic: str, depth: int):
                 output_tail = (output_tail + [text])[-12:]
             _mission_runtime[mission_id]["last_output_at"] = time.time()
             # Detect phase transitions
-            if "Scout done" in text or "scout.*done" in text.lower():
+            if text.startswith("BEHIVE_PHASE "):
+                stage = text.split(" ", 1)[1].strip()
+                if stage in ("planning","scout","harvest","process","falsify","analyze","synth","graph"):
+                    current_phase = stage
+                    _mission_runtime[mission_id]["phase"] = stage
+                    _emit_event(mission_id, "phase", {"phase": stage, "event": "started"})
+                    _update_phase(mission_id, stage)
+            elif text.startswith("BEHIVE_SCOUT "):
+                progress = text.split(" ", 1)[1]
+                _mission_runtime[mission_id]["plan_progress"] = progress
+                _emit_event(mission_id, "scout", {"message": progress})
+            elif text.startswith("BEHIVE_PLAN "):
+                progress = text.split(" ", 1)[1]
+                _mission_runtime[mission_id]["plan_progress"] = progress
+                _emit_event(mission_id, "planning", {"message": progress})
+            elif "Scout done" in text or "scout.*done" in text.lower():
                 current_phase = "harvest"
                 _mission_runtime[mission_id]["phase"] = current_phase
                 _emit_event(mission_id, "phase", {"phase": "harvest", "event": "started"})

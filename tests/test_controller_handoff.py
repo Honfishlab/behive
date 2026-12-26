@@ -99,6 +99,8 @@ def test_question_score_sql_does_not_confuse_adapter_placeholders():
                 return Result(("project_1", "question_1"))
             if "SELECT id FROM hive_missions" in sql:
                 return Rows([("mission_1",)])
+            if "quality_metrics->>'quality_review_version'" in sql:
+                return Result((0,))  # legacy mission fixture
             if "FROM hive_claims WHERE mission_id=ANY" in sql:
                 return Rows([
                     ("supported", "https://doi.org/10.1002/one", {"evidence_class":"direct"}, {}, "observation", "measured"),

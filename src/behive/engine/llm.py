@@ -22,6 +22,7 @@ import logging
 from typing import Optional
 
 log = logging.getLogger(__name__)
+from behive.engine import spark_inference as _spark
 
 
 # ─── Model Resolution ────────────────────────────────────────────────────────
@@ -52,6 +53,9 @@ _KEY_TO_PROVIDER = {
 def _get_configured_model(stage: str) -> str:
     """Get model for a pipeline stage. Provider-agnostic resolution."""
     
+    if not _spark.cloud_authorized():
+        return _spark.spark_model()
+
     # 1. Per-stage override (e.g. BEHIVE_MODEL_SYNTH=openai/gpt-4o)
     stage_model = os.environ.get(f"BEHIVE_MODEL_{stage.upper()}")
     if stage_model:
@@ -136,6 +140,7 @@ def complete(
     max_tokens: int = 4096,
     temperature: float = 0.3,
     json_mode: bool = False,
+    *, spark_timeout: int = 180,
 ) -> str:
     """
     Synchronous LLM completion. Routes to user's configured model.
@@ -151,6 +156,9 @@ def complete(
     Returns:
         Generated text (str). Empty string on failure.
     """
+    if not _spark.cloud_authorized():
+        return _spark.complete(prompt, system, max_tokens, temperature, json_mode, timeout=spark_timeout)
+
     error = _check_keys()
     if error:
         raise RuntimeError(error)
@@ -240,6 +248,10 @@ async def complete_async(
     json_mode: bool = False,
 ) -> str:
     """Async version of complete(). Uses litellm async or falls back to sync."""
+    if not _spark.cloud_authorized():
+        import asyncio
+        return await asyncio.to_thread(_spark.complete, prompt, system, max_tokens, temperature, json_mode)
+
     error = _check_keys()
     if error:
         raise RuntimeError(error)
@@ -296,6 +308,8 @@ def _direct_call(
     temperature: float,
 ) -> str:
     """Direct API call without litellm. Limited to Anthropic, OpenAI, Bedrock."""
+    if not _spark.cloud_authorized():
+        raise RuntimeError("Cloud inference requires explicit owner authorization.")
     
     if "anthropic" in model and os.environ.get("ANTHROPIC_API_KEY"):
         return _call_anthropic(model, prompt, system, max_tokens, temperature)
@@ -312,6 +326,8 @@ def _direct_call(
 
 def _call_anthropic(model: str, prompt: str, system: str, max_tokens: int, temperature: float) -> str:
     """Direct Anthropic API call."""
+    if not _spark.cloud_authorized():
+        raise RuntimeError("Cloud inference requires explicit owner authorization.")
     import httpx
     
     api_key = os.environ.get("ANTHROPIC_API_KEY")
@@ -344,6 +360,8 @@ def _call_anthropic(model: str, prompt: str, system: str, max_tokens: int, tempe
 
 def _call_openai(model: str, prompt: str, system: str, max_tokens: int, temperature: float) -> str:
     """Direct OpenAI API call."""
+    if not _spark.cloud_authorized():
+        raise RuntimeError("Cloud inference requires explicit owner authorization.")
     import httpx
     
     api_key = os.environ.get("OPENAI_API_KEY")
@@ -379,6 +397,8 @@ def _call_openai(model: str, prompt: str, system: str, max_tokens: int, temperat
 
 def _call_bedrock(model: str, prompt: str, system: str, max_tokens: int, temperature: float) -> str:
     """Direct AWS Bedrock call."""
+    if not _spark.cloud_authorized():
+        raise RuntimeError("Cloud inference requires explicit owner authorization.")
     import boto3
     
     model_id = model.replace("bedrock/", "") if model.startswith("bedrock/") else model
@@ -427,6 +447,12 @@ def embed(texts: list[str], model: str = "") -> list[list[float]]:
     
     Returns list of float vectors (one per input text).
     """
+    if not _spark.cloud_authorized():
+        # Embedding indexes must not silently change models or dimensions.
+        local_model = model or os.environ.get("BEHIVE_EMBED_MODEL", "")
+        if not local_model.startswith("local/"):
+            raise RuntimeError("Cloud embeddings disabled. Configure a compatible local embedding model explicitly.")
+        return _local_embed(texts, local_model.removeprefix("local/"))
     embed_model = model or _EMBED_MODEL or _detect_embed_model()
     
     if not embed_model:

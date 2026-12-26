@@ -85,10 +85,14 @@ class SwarmScout:
         self.topic = topic
         self.db = _pg_connect_retry(DB_PATH)
         # Semaphores — maximised for swarm multiplication
-        self._ddg_sem   = asyncio.Semaphore(32)   # 32 parallel DDG calls
-        self._http_sem  = asyncio.Semaphore(24)   # 24 parallel HTTP fetches
-        # Dedicated thread pool for blocking I/O (DDG, feedparser, urllib)
-        self._executor  = __import__('concurrent.futures', fromlist=['ThreadPoolExecutor']).ThreadPoolExecutor(max_workers=32)
+        from behive.engine.spark_inference import cloud_authorized
+        self._local_mode = not cloud_authorized()
+        # A desktop must not launch 32 concurrent Chromium instances.
+        web_limit = 3 if self._local_mode else 32
+        http_limit = 4 if self._local_mode else 24
+        self._ddg_sem = asyncio.Semaphore(web_limit)
+        self._http_sem = asyncio.Semaphore(http_limit)
+        self._executor = __import__('concurrent.futures', fromlist=['ThreadPoolExecutor']).ThreadPoolExecutor(max_workers=http_limit)
         self._seen_urls: set[str] = set()
         self._lock = asyncio.Lock()
         self._total_saved = 0
@@ -302,7 +306,7 @@ class SwarmScout:
             try:
                 from behive.engine.search_backends import get_engine
                 engine = get_engine()
-                results = await engine.search(query, max_results)
+                results = await engine.search(query, min(max_results, 10) if self._local_mode else max_results)
                 return [
                     {"url": r.get("url", ""), "title": r.get("title", ""),
                      "snippet": r.get("snippet", "")}
@@ -351,7 +355,11 @@ class SwarmScout:
     # ── Scout method: DDG academic ────────────────────────────────────────────
 
     async def _ddg_academic(self, query: str, max_results: int = 25) -> list[dict]:
-        full_q = f"site:arxiv.org OR site:scholar.google.com {query}"
+        if self._local_mode:
+            # Preserve precise queries; don't confine biomedical searches to arXiv.
+            full_q = query if "site:" in query.lower() else f"{query} study research"
+        else:
+            full_q = f"site:arxiv.org OR site:scholar.google.com {query}"
         return await self._ddg_text(full_q, max_results=max_results)
 
     # ── Scout method: Google News RSS ────────────────────────────────────────
@@ -519,12 +527,17 @@ class SwarmScout:
                 fan_methods.add(method)
 
             # Automatic fan-out companions (always bolt these on)
-            if "ddg_text" not in fan_methods:
-                fan_coros.append(self._ddg_text(query, region))
-            if "ddg_news" not in fan_methods:
-                fan_coros.append(self._ddg_news(query, region))
-            if "google_rss" not in fan_methods and lang in ("en", "pl", "tr"):
-                fan_coros.append(self._google_rss(query, lang))
+            if self._local_mode:
+                # One selected search per planned task; no automatic 4x fan-out.
+                if not fan_coros:
+                    fan_coros.append(self._ddg_text(query, region))
+            else:
+                if "ddg_text" not in fan_methods:
+                    fan_coros.append(self._ddg_text(query, region))
+                if "ddg_news" not in fan_methods:
+                    fan_coros.append(self._ddg_news(query, region))
+                if "google_rss" not in fan_methods and lang in ("en", "pl", "tr"):
+                    fan_coros.append(self._google_rss(query, lang))
 
             results_nested = await asyncio.gather(*fan_coros, return_exceptions=True)
 
@@ -570,8 +583,13 @@ class SwarmScout:
         log.debug(f"{'='*62}\n")
 
         t0 = time.time()
-        coroutines = [self._run_task(task) for task in plan]
-        await asyncio.gather(*coroutines, return_exceptions=True)
+        if self._local_mode:
+            # Bound outer tasks as well as browser and HTTP semaphores.
+            for offset in range(0, len(plan), 3):
+                await asyncio.gather(*(self._run_task(task) for task in plan[offset:offset+3]), return_exceptions=True)
+                print(f"BEHIVE_SCOUT {min(offset+3,len(plan))}/{len(plan)} searches; {self._total_saved} new sources", flush=True)
+        else:
+            await asyncio.gather(*(self._run_task(task) for task in plan), return_exceptions=True)
         elapsed = time.time() - t0
 
         # Print breakdown
@@ -723,8 +741,12 @@ def main() -> None:
             log.debug("Error: plan JSON must be a list of scout task objects")
             sys.exit(1)
 
-        # topic: try to infer from plan or leave blank
+        # A search task is not the mission's canonical research question.
         topic = plan[0].get("query", "") if plan else ""
+        if "--mission-topic" in remaining:
+            idx = remaining.index("--mission-topic")
+            if idx+1 < len(remaining):
+                topic = remaining[idx+1]
         log.info(f"[hive2_scout] MODE=queen-planned  mission={mission_id}  tasks={len(plan)}")
 
     # ── MODE 2: standalone ───────────────────────────────────────────────────
@@ -739,13 +761,14 @@ def main() -> None:
 
     scout = SwarmScout(mission_id, topic)
     try:
-        from behive.engine.authority import ingest_authority_sources
-        authority = ingest_authority_sources(
-            mission_id, topic,
-            expand_queries=os.environ.get("BEHIVE_TARGETED_PROBE") != "1",
-        )
-        log.info("[authority] %s verified, %s evidence-ready, %s tier-one",
-                 authority["verified_sources"], authority["evidence_ready"], authority["tier_one"])
+        if "--skip-authority" not in remaining:
+            from behive.engine.authority import ingest_authority_sources
+            authority = ingest_authority_sources(
+                mission_id, topic,
+                expand_queries=os.environ.get("BEHIVE_TARGETED_PROBE") != "1",
+            )
+            log.info("[authority] %s verified, %s evidence-ready, %s tier-one",
+                     authority["verified_sources"], authority["evidence_ready"], authority["tier_one"])
     except Exception as exc:
         log.warning("[authority] registry discovery unavailable: %s", exc)
     total = asyncio.run(scout.execute_plan(plan))

@@ -71,6 +71,11 @@ _QUERY_STOPWORDS = {
 }
 
 
+def _mission_topic(db, mission_id: str, fallback: str = "") -> str:
+    row = db.execute("SELECT topic FROM hive_missions WHERE id=?", [mission_id]).fetchone()
+    return str(row[0]) if row and row[0] else fallback
+
+
 def _is_relevant(topic: str, title: str, abstract: str = "") -> bool:
     """Explainable entity-and-context admission, shared by sources and claims."""
     return bool(assess_relevance(topic, title, abstract)["accepted"])
@@ -101,8 +106,7 @@ def _save(db, mission_id: str, *, url: str, title: str, abstract: str, source_ty
           method: str, persistent_id: str, tier: int, authority: int,
           open_access: bool | None, primary: bool | None, provenance: dict,
           content: str = "") -> bool:
-    topic_row = db.execute("SELECT topic FROM hive_missions WHERE id=?", [mission_id]).fetchone()
-    relevance = assess_relevance(topic_row[0] if topic_row else "", title, abstract or content)
+    relevance = assess_relevance(_mission_topic(db, mission_id), title, (abstract+" "+content) if method in ("europe_pmc_fulltext","pubmed_pmc_fulltext") else abstract or content)
     if not relevance["accepted"]:
         from behive.engine.evidence_ledger import record
         record(mission_id, "scout", "source", "rejected", item_id=url,
@@ -123,28 +127,33 @@ def _save(db, mission_id: str, *, url: str, title: str, abstract: str, source_ty
     )
     words = len(content.split())
     if words >= 80:
-        db.execute(
-            """INSERT INTO hive_content
-               (mission_id,url,domain,title,raw_text,word_count,harvest_method,language,
-                quality_score,author,published_date,keywords,harvested_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NOW()) ON CONFLICT DO NOTHING""",
-            [mission_id, url, domain, title[:512], content, words, method, "en",
-             0.95 if words >= 500 else 0.82, str(provenance.get("authors") or "")[:500],
-             str(provenance.get("published") or ""),
-             json.dumps([persistent_id, "registry_verified", f"evidence_tier_{tier}"])],
-        )
-        db.execute("UPDATE hive_sources SET status='done' WHERE mission_id=? AND url=?", [mission_id, url])
+        previous=db.execute("SELECT id,word_count,harvest_method FROM hive_content WHERE mission_id=? AND url=? ORDER BY word_count DESC,id LIMIT 1",[mission_id,url]).fetchone()
+        params=[domain,title[:512],content,words,method,"en",
+                .95 if words>=500 else .82,str(provenance.get("authors") or "")[:500],
+                str(provenance.get("published") or ""),json.dumps([persistent_id,"registry_verified",f"evidence_tier_{tier}"])]
+        if previous is None:
+            db.execute("""INSERT INTO hive_content(mission_id,url,domain,title,raw_text,word_count,harvest_method,language,
+                    quality_score,author,published_date,keywords,harvested_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,NOW())""",[mission_id,url,*params])
+        elif method in ("europe_pmc_fulltext","pubmed_pmc_fulltext") and (
+                 previous[2] not in ("europe_pmc_fulltext","pubmed_pmc_fulltext") or words>int(previous[1] or 0)):
+            db.execute("""UPDATE hive_content SET domain=?,title=?,raw_text=?,word_count=?,harvest_method=?,language=?,
+                quality_score=?,author=?,published_date=?,keywords=?,harvested_at=NOW() WHERE id=?""",[*params,previous[0]])
+            db.execute("""UPDATE hive_sources SET harvest_method=?,persistent_id=?,provenance=?::jsonb,status='done'
+                WHERE mission_id=? AND url=?""",[method,persistent_id,json.dumps(provenance),mission_id,url])
+        db.execute("UPDATE hive_sources SET status='done' WHERE mission_id=? AND url=?", [mission_id,url])
     from behive.engine.evidence_ledger import record
     record(mission_id, "scout", "source", "admitted", item_id=url,
            reason="matched canonical research intent", details=relevance, db=db)
     return not existed
 
 
-def _europe_pmc(mission_id: str, topic: str, db, limit: int) -> dict:
+def _europe_pmc(mission_id: str, topic: str, db, limit: int, fulltext_probe: bool=False) -> dict:
     query = urllib.parse.urlencode({"query": topic, "format": "json", "resultType": "core", "pageSize": limit})
     results = json.loads(_get(f"https://www.ebi.ac.uk/europepmc/webservices/rest/search?{query}"))\
         .get("resultList", {}).get("result", [])
     saved = full_text = abstracts = 0
+    mission_topic = _mission_topic(db, mission_id, topic)
     for item in results:
         source = item.get("source", "MED")
         record_id = item.get("id") or item.get("pmid")
@@ -154,13 +163,20 @@ def _europe_pmc(mission_id: str, topic: str, db, limit: int) -> dict:
         persistent_id = f"PMCID:{pmcid}" if pmcid else f"PMID:{item.get('pmid') or record_id}"
         abstract = _plain(item.get("abstractText"))
         title = item.get("title") or persistent_id
-        if not _is_relevant(topic, title, abstract):
+        is_oa = str(item.get("isOpenAccess", "N")).upper() == "Y"
+        initial_relevant=_is_relevant(mission_topic,title,abstract)
+        if not initial_relevant and not (fulltext_probe and pmcid and is_oa):
+            from behive.engine.evidence_ledger import record
+            record(mission_id, "scout", "source", "rejected",
+                   item_id=f"https://europepmc.org/article/{source}/{record_id}",
+                   reason="entity/context relevance gate",
+                   details=assess_relevance(mission_topic, title, abstract), db=db)
             continue
         content, method = abstract, "europe_pmc_abstract"
-        is_oa = str(item.get("isOpenAccess", "N")).upper() == "Y"
-        if pmcid and is_oa and full_text < 8:
+        if pmcid and is_oa and full_text < (4 if fulltext_probe else 8):
             try:
-                candidate = _xml_text(_get(
+                from behive.engine.study_registry import cached_pmc_text
+                candidate = cached_pmc_text(db, mission_id, pmcid) or _xml_text(_get(
                     f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML", "application/xml"))
                 if len(candidate.split()) >= 500:
                     content, method, full_text = candidate, "europe_pmc_fulltext", full_text + 1
@@ -168,15 +184,18 @@ def _europe_pmc(mission_id: str, topic: str, db, limit: int) -> dict:
                 log.debug("Europe PMC full text unavailable for %s: %s", pmcid, exc)
         if abstract:
             abstracts += 1
+        types=(item.get("pubTypeList") or {}).get("pubType") or [item.get("pubType") or ""]
+        if isinstance(types,str):types=[types]
+        primary=not any(re.search(r"review|meta.analysis|conference|congress|editorial|comment",str(t),re.I) for t in types)
         provenance = {"registry": "Europe PMC", "pmid": item.get("pmid"), "pmcid": pmcid,
-                      "doi": doi, "journal": item.get("journalTitle"),
+                      "doi": doi, "journal": item.get("journalTitle"),"publication_types":types,
                       "authors": item.get("authorString"),
                       "published": item.get("firstPublicationDate") or item.get("pubYear"),
                       "cited_by_count": item.get("citedByCount"), "open_access": is_oa}
         if _save(db, mission_id, url=f"https://europepmc.org/article/{source}/{record_id}",
                  title=title, abstract=abstract,
                  source_type="scholarly_primary", method=method, persistent_id=persistent_id,
-                 tier=1, authority=20, open_access=is_oa, primary=True,
+                 tier=1, authority=20, open_access=is_oa, primary=primary,
                  provenance=provenance, content=content):
             saved += 1
     return {"registry": "europe_pmc", "found": len(results), "saved": saved,
@@ -196,8 +215,6 @@ def _crossref(mission_id: str, topic: str, db, limit: int) -> dict:
         if not doi or not title:
             continue
         abstract = _plain(item.get("abstract"))
-        if not _is_relevant(topic, title, abstract):
-            continue
         authors = ", ".join(" ".join(filter(None, (a.get("given"), a.get("family")))) for a in item.get("author", []))
         dates = (item.get("published-print") or item.get("published-online") or {}).get("date-parts") or []
         provenance = {"registry": "Crossref", "doi": doi, "publisher": item.get("publisher"),
@@ -220,19 +237,36 @@ def _pubmed(mission_id: str, topic: str, db, limit: int) -> dict:
     if not ids: return {"registry":"pubmed","found":0,"saved":0}
     xml = _get("https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?" + urllib.parse.urlencode(
         {"db":"pubmed","id":",".join(ids),"retmode":"xml"}), "application/xml")
-    root = ET.fromstring(xml); saved = 0
+    root = ET.fromstring(xml); saved = 0; full_text = 0
     for article in root.findall(".//PubmedArticle"):
         pmid = _plain(article.findtext(".//PMID")); title = _xml_text(ET.tostring(article.find(".//ArticleTitle"), encoding="unicode")) if article.find(".//ArticleTitle") is not None else pmid
         abstract = " ".join(_plain("".join(x.itertext())) for x in article.findall(".//AbstractText"))
         if not pmid or not title: continue
-        if not _is_relevant(topic, title, abstract): continue
         publication_types = [_plain(x.text) for x in article.findall(".//PublicationType")]
-        provenance={"registry":"PubMed","pmid":pmid,"journal":_plain(article.findtext(".//Journal/Title")),
+        ids_by_type={x.attrib.get("IdType"): _plain(x.text) for x in article.findall(".//ArticleId")}
+        pmcid=ids_by_type.get("pmc"); doi=ids_by_type.get("doi")
+        authors=", ".join(" ".join(filter(None,(_plain(x.findtext("ForeName")),_plain(x.findtext("LastName")))))
+                          for x in article.findall(".//AuthorList/Author"))
+        provenance={"registry":"PubMed","pmid":pmid,"pmcid":pmcid,"doi":doi,"authors":authors,
+                    "journal":_plain(article.findtext(".//Journal/Title")),
                     "published":_plain(article.findtext(".//PubDate/Year")),"publication_types":publication_types}
+        if not _is_relevant(_mission_topic(db,mission_id,topic),title,abstract):
+            continue
+        content, method = abstract, "pubmed_abstract"
+        if pmcid and full_text < 4:
+            try:
+                from behive.engine.study_registry import cached_pmc_text
+                candidate=cached_pmc_text(db,mission_id,pmcid) or _xml_text(_get(
+                    f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML","application/xml"))
+                if len(candidate.split())>=500:
+                    content,method,full_text=candidate,"pubmed_pmc_fulltext",full_text+1
+            except Exception as exc:
+                log.debug("PubMed linked full text unavailable for %s: %s",pmcid,exc)
         if _save(db,mission_id,url=f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",title=title,abstract=abstract,
-                 source_type="scholarly_primary",method="pubmed_abstract",persistent_id=f"PMID:{pmid}",tier=1,
-                 authority=20,open_access=None,primary=not any("Review" in x for x in publication_types),
-                 provenance=provenance,content=abstract): saved += 1
+                 source_type="scholarly_primary",method=method,persistent_id=f"PMID:{pmid}",tier=1,
+                 authority=20,open_access=True if method=="pubmed_pmc_fulltext" else None,
+                 primary=not any("Review" in x or "Meta-Analysis" in x for x in publication_types),
+                 provenance=provenance,content=content): saved += 1
     return {"registry":"pubmed","found":len(ids),"saved":saved}
 
 
@@ -248,7 +282,6 @@ def _clinical_trials(mission_id: str, topic: str, db, limit: int) -> dict:
         content=" ".join(filter(None,[title,identification.get("officialTitle"),
             (protocol.get("descriptionModule",{}) or {}).get("briefSummary"),
             json.dumps(design,default=str),json.dumps(outcomes,default=str)]))
-        if not _is_relevant(topic, title, content): continue
         provenance={"registry":"ClinicalTrials.gov","nct_id":nct,"overall_status":status.get("overallStatus"),
                     "study_type":design.get("studyType"),"phases":design.get("phases") or []}
         if _save(db,mission_id,url=f"https://clinicaltrials.gov/study/{nct}",title=title,abstract=content[:4000],
@@ -263,7 +296,6 @@ def _openalex(mission_id: str, topic: str, db, limit: int) -> dict:
     for item in results:
         oid=str(item.get("id") or "").rsplit("/",1)[-1]; title=item.get("title"); doi=item.get("doi")
         if not oid or not title: continue
-        if not _is_relevant(topic, title): continue
         location=item.get("primary_location") or {}; landing=location.get("landing_page_url") or doi or item.get("id")
         authors=", ".join((a.get("author") or {}).get("display_name","") for a in item.get("authorships") or [])
         provenance={"registry":"OpenAlex","openalex_id":oid,"doi":doi,"published":item.get("publication_year"),
@@ -286,7 +318,6 @@ def _geo(mission_id: str, topic: str, db, limit: int) -> dict:
         item=summary.get(uid) or {}; accession=item.get("accession"); title=item.get("title")
         if not accession or not title: continue
         content=" ".join(filter(None,[title,item.get("summary"),item.get("overall_design"),item.get("organism")]))
-        if not _is_relevant(topic, title, content): continue
         provenance={"registry":"NCBI GEO","accession":accession,"organism":item.get("taxon"),
                     "samples":item.get("n_samples"),"published":item.get("pdat")}
         if _save(db,mission_id,url=f"https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc={accession}",title=title,
@@ -303,7 +334,6 @@ def _nih_reporter(mission_id: str, topic: str, db, limit: int) -> dict:
         project_num=item.get("project_num") or item.get("core_project_num"); title=item.get("project_title")
         if not project_num or not title: continue
         content=" ".join(filter(None,[title,item.get("abstract_text"),item.get("terms")]))
-        if not _is_relevant(topic, title, content): continue
         org=item.get("organization") or {}; provenance={"registry":"NIH RePORTER","project_num":project_num,
             "fiscal_year":item.get("fiscal_year"),"organization":org.get("org_name"),"principal_investigators":item.get("principal_investigators") or []}
         if _save(db,mission_id,url=f"https://reporter.nih.gov/project-details/{urllib.parse.quote(str(item.get('appl_id') or project_num))}",
@@ -315,12 +345,18 @@ def _nih_reporter(mission_id: str, topic: str, db, limit: int) -> dict:
 
 def ingest_authority_sources(mission_id: str, topic: str, limit: int = 25,
                              source_family: str | None = None,
-                             expand_queries: bool = True) -> dict:
+                             expand_queries: bool = True, fulltext_probe: bool=False) -> dict:
     """Ingest registry-verified records and usable text before broad web discovery."""
     db = connect()
     _ensure_schema(db)
+    from behive.engine.study_registry import reuse_project_material
+    reused=reuse_project_material(db,mission_id)
+    if reused:
+        from behive.engine.evidence_ledger import record
+        record(mission_id,"scout","study_reuse","completed",reason="Matched same-project saved studies",details={"reused":reused},db=db)
     routes={
         "primary_study": (("Europe PMC",_europe_pmc),("PubMed",_pubmed)),
+        "europe_pmc": (("Europe PMC",_europe_pmc),),
         "dataset": (("NCBI GEO",_geo),("OpenAlex",_openalex),("Europe PMC",_europe_pmc)),
         "registry": (("ClinicalTrials.gov",_clinical_trials),("NIH RePORTER",_nih_reporter),("PubMed",_pubmed)),
         "regulatory": (("ClinicalTrials.gov",_clinical_trials),("NIH RePORTER",_nih_reporter)),
@@ -344,10 +380,23 @@ def ingest_authority_sources(mission_id: str, topic: str, limit: int = 25,
             try:
                 # Registry calls use the focused query. _save independently
                 # enforces relevance against the canonical mission topic.
-                report = function(mission_id, family["query"], db, per_query)
+                report = function(mission_id, family["query"], db, per_query,fulltext_probe=True) if function is _europe_pmc and fulltext_probe else function(mission_id, family["query"], db, per_query)
                 report["purpose"] = family["purpose"]
                 report["query"] = family["query"]
                 reports.append(report)
+                from hashlib import sha256
+                from behive.engine.controller import ensure_schema as ensure_controller_schema
+                ensure_controller_schema(db)
+                normalized=" ".join(family["query"].casefold().split())
+                key=sha256((name+"|"+normalized).encode()).hexdigest()
+                db.execute("""INSERT INTO hive_research_queries(mission_id,normalized_query,query_hash,result_count,novel_source_count,status)
+                   VALUES (?,?,?,?,NULL,'completed') ON CONFLICT(mission_id,query_hash) DO UPDATE SET
+                   result_count=EXCLUDED.result_count,status='completed'""",
+                   [mission_id,normalized,key,int(report.get("found",0))])
+                from behive.engine.evidence_ledger import record
+                record(mission_id,"scout","registry_query","completed",item_id=name,
+                       reason="bounded registry query",details={"query":family["query"],"found":report.get("found",0),
+                           "saved":report.get("saved",0),"purpose":family["purpose"]},db=db)
             except Exception as exc:
                 log.warning("Authority registry %s failed for %s: %s", name, family["purpose"], exc)
                 errors.append({"registry": name, "purpose": family["purpose"], "error": str(exc)[:300]})
@@ -357,5 +406,5 @@ def ingest_authority_sources(mission_id: str, topic: str, limit: int = 25,
            FROM hive_sources WHERE mission_id=? AND verification_status='registry_verified'""", [mission_id]
     ).fetchone()
     db.close()
-    return {"source_family":source_family or "general","registries": reports, "errors": errors,
+    return {"source_family":source_family or "general","registries": reports, "errors": errors, "reused_studies":reused,
             "verified_sources": counts[0],"evidence_ready": counts[1], "tier_one": counts[2]}

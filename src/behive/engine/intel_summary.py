@@ -69,6 +69,10 @@ def _init_db(con: Any):
 
 def _sglang(prompt: str, system: str = "", max_tokens: int = 2048) -> str:
     """Call SGLang/Qwen on port 8002."""
+    from behive.engine.spark_inference import cloud_authorized
+    if not cloud_authorized():
+        from behive.engine.llm import complete
+        return complete(prompt, stage="synth", system=system, max_tokens=max_tokens)
     try:
         import urllib.request, json as _json
         messages = []

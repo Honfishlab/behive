@@ -100,7 +100,7 @@ Tasks:
 Return the full restructured report in Markdown.""", max_tokens=4096)
         if len(edited) > 500:
             report = edited
-            log.info("[QUEEN] Multi-role: Editor pass ✓ (Bedrock)")
+            log.info("[QUEEN] Multi-role: Editor pass ✓ (configured inference)")
     except Exception as e:
         log.warning(f"[QUEEN] Multi-role: Editor skipped ({e})")
 
@@ -123,7 +123,7 @@ Tasks:
 Return the full annotated report in Markdown.""", max_tokens=4096)
         if len(reviewed) > 500:
             report = reviewed
-            log.info("[QUEEN] Multi-role: Reviewer pass ✓ (Bedrock)")
+            log.info("[QUEEN] Multi-role: Reviewer pass ✓ (configured inference)")
     except Exception as e:
         log.warning(f"[QUEEN] Multi-role: Reviewer skipped ({e})")
 
@@ -148,7 +148,7 @@ Tasks:
 Return the complete final report in Markdown.""", max_tokens=4096)
         if len(written) > 500:
             report = written
-            log.info("[QUEEN] Multi-role: Writer pass ✓ (Bedrock)")
+            log.info("[QUEEN] Multi-role: Writer pass ✓ (configured inference)")
     except Exception as e:
         log.warning(f"[QUEEN] Multi-role: Writer skipped ({e})")
 
@@ -158,6 +158,38 @@ Return the complete final report in Markdown.""", max_tokens=4096)
 # ---------------------------------------------------------------------------
 # Queen class
 # ---------------------------------------------------------------------------
+
+def ensure_synthesis_memory_schema(con):
+    """Create missing legacy persistence tables on PostgreSQL."""
+    con.execute("CREATE TABLE IF NOT EXISTS hive3_mission_memory (id BIGINT PRIMARY KEY, "
+                "mission_id VARCHAR NOT NULL UNIQUE, mission_topic TEXT NOT NULL, "
+                "completed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, key_findings TEXT NOT NULL, confidence DOUBLE PRECISION)")
+    con.execute("CREATE TABLE IF NOT EXISTS hive3_calibration_log (id BIGSERIAL PRIMARY KEY, "
+                "mission_id VARCHAR NOT NULL, prediction TEXT NOT NULL, confidence_stated DOUBLE PRECISION, "
+                "outcome VARCHAR, outcome_evidence TEXT, time_to_outcome_hours DOUBLE PRECISION, "
+                "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, resolved_at TIMESTAMP)")
+
+
+def persist_evidence_memory(con, mission_id, topic):
+    """Persist citation-supported findings, never narrative labels as facts."""
+    ensure_synthesis_memory_schema(con)
+    rows = con.execute("SELECT claim,confidence,source_url FROM hive_claims WHERE mission_id=? "
+                       "AND integrity_status='supported' AND COALESCE(is_garbage,FALSE)=FALSE "
+                       "ORDER BY confidence DESC LIMIT 5", [mission_id]).fetchall()
+    findings = [{"fact": str(r[0])[:2000], "confidence": float(r[1] or 0),
+                 "source_url": r[2], "status": "citation_supported"} for r in rows]
+    conf = sum(f["confidence"] for f in findings)/max(1,len(findings))
+    existing = con.execute("SELECT id FROM hive3_mission_memory WHERE mission_id=?", [mission_id]).fetchone()
+    payload = json.dumps(findings,ensure_ascii=False)
+    if existing:
+        con.execute("UPDATE hive3_mission_memory SET key_findings=?,confidence=?,completed_at=NOW() WHERE mission_id=?",
+                    [payload,conf,mission_id])
+    else:
+        next_id = con.execute("SELECT COALESCE(MAX(id),0)+1 FROM hive3_mission_memory").fetchone()[0]
+        con.execute("INSERT INTO hive3_mission_memory (id,mission_id,mission_topic,key_findings,confidence) VALUES (?,?,?,?,?)",
+                    [next_id,mission_id,topic,payload,conf])
+    return len(findings)
+
 
 class Queen:
     """Queen synthesizer — multi-pass evidence hierarchy, narrative generation, and PDF output."""
@@ -1609,6 +1641,8 @@ Słowa: {m['total_words']} | Encje: {m['total_entities']} | Fakty: {m['total_fac
             fuir_entries = synthesis.get("fuir_entries", [])
             fuir_json    = json.dumps(fuir_entries, ensure_ascii=False)
 
+            ensure_synthesis_memory_schema(con)
+
             # Build must_know_insight from top CONFIRMED finding
             brief = synthesis.get("brief", "")
             # Extract first CONFIRMED line as must-know
@@ -1648,50 +1682,8 @@ Słowa: {m['total_words']} | Encje: {m['total_entities']} | Fakty: {m['total_fac
             ])
 
             # ── 2. hive3_mission_memory ──────────────────────────────────────
-            # Extract key_findings: CONFIRMED lines from brief
-            key_findings_list = []
-            for line in brief.splitlines():
-                stripped = line.strip()
-                if ("[CONFIRMED]" in stripped or "[PROBABLE]" in stripped) \
-                        and len(stripped) > 30:
-                    key_findings_list.append({
-                        "fact":       stripped[:300],
-                        "confidence": conf_raw,
-                        "domain":     "synthesis",
-                    })
-                if len(key_findings_list) >= 5:
-                    break
-
-            key_findings_json = json.dumps(
-                key_findings_list, ensure_ascii=False
-            )
-
-            # Upsert: if mission exists update, else insert
-            existing = con.execute(
-                "SELECT id FROM hive3_mission_memory WHERE mission_id = ?", [mid]
-            ).fetchone()
-
-            if existing:
-                con.execute("""
-                    UPDATE hive3_mission_memory
-                    SET key_findings = ?,
-                        confidence   = ?,
-                        completed_at = NOW()
-                    WHERE mission_id = ?
-                """, [key_findings_json, conf_raw, mid])
-                log.info("[QUEEN] hive3_mission_memory updated.")
-            else:
-                # Need next id
-                max_id = con.execute(
-                    "SELECT COALESCE(MAX(id), 0) FROM hive3_mission_memory"
-                ).fetchone()[0]
-                con.execute("""
-                    INSERT INTO hive3_mission_memory
-                        (id, mission_id, mission_topic, completed_at,
-                         key_findings, confidence)
-                    VALUES (?, ?, ?, NOW(), ?, ?)
-                """, [max_id + 1, mid, topic, key_findings_json, conf_raw])
-                log.info("[QUEEN] hive3_mission_memory inserted.")
+            memory_count = persist_evidence_memory(con, mid, topic)
+            log.info("[QUEEN] Mission memory: %d citation-supported findings", memory_count)
 
             # ── 3. hive3_calibration_log — PRED entries ──────────────────────
             pred_entries = [
@@ -1724,6 +1716,7 @@ Słowa: {m['total_words']} | Encje: {m['total_entities']} | Fakty: {m['total_fac
         except Exception as e:
             log.info(f"[QUEEN] BŁĄD persystencji: {e}")
             traceback.print_exc(file=sys.stderr)
+            raise
         finally:
             if con:
                 con.close()
