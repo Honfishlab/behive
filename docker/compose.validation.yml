@@ -1,0 +1,46 @@
+# Run from the checkout with docker compose -p behive-lab -f docker/compose.validation.yml
+# Temporary test database. No production network, files, credentials or published ports.
+services:
+  labdb:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: lab
+      POSTGRES_DB: behive_crossview_test
+      POSTGRES_HOST_AUTH_METHOD: trust
+    tmpfs:
+      - /var/lib/postgresql/data
+    volumes:
+      - ../src/behive/init-db.sql:/docker-entrypoint-initdb.d/00-schema.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "lab", "-d", "behive_crossview_test"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [validation]
+  check:
+    image: behive-behive
+    pull_policy: never
+    depends_on:
+      labdb:
+        condition: service_healthy
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONPATH: /app/src
+      BEHIVE_DB_URL: postgresql://lab:lab@labdb:5432/behive_crossview_test
+      HIVE_PG_DATABASE: behive_crossview_test
+      HIVE_PG_HOST: labdb
+      HIVE_PG_USER: lab
+      HIVE_PG_PASSWORD: lab
+      BEHIVE_LLM_MODE: spark
+      BEHIVE_ALLOW_CLOUD_LLM: "0"
+      BEHIVE_SPARK_URL: ${BEHIVE_SPARK_URL:-http://127.0.0.1:8001/v1}
+      BEHIVE_SPARK_MODEL: ${BEHIVE_SPARK_MODEL:-nvidia/Qwen3.6-35B-A3B-NVFP4}
+    volumes:
+      - ../src:/app/src:ro
+      - ../tests:/app/tests:ro
+      - ../scripts:/app/scripts:ro
+    networks: [validation, default]
+    command: ["python", "tests/discovery_acceptance.py"]
+networks:
+  validation:
+    internal: true

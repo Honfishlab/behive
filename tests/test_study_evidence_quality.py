@@ -217,6 +217,7 @@ def test_current_direct_review_cannot_be_overruled_by_topic_alias_fallback():
     body="Bacterial cultures received acetaminophen. "+quote
     url="https://doi.org/10.1234/fixture"
     review={"verdict":"direct","claim":claim,"source_url":url,"material_level":"full_text",
+            "scope_check":{"status":"matched"},
             "quote_key":hash_text(_space(quote)),
             "review_hash":review_fingerprint(topic,claim,quote,body,"full_text","supported")}
     assert reviewed_direct_is_current(review,topic,claim,url,quote,body,"supported")

@@ -28,6 +28,8 @@ def quarantine_irrelevant_claims(mission_id: str) -> dict:
         ).fetchall()
         rejected, restored = [], []
         for claim_id, claim, evidence, is_garbage, integrity_status, url, quality in claims:
+            if (quality or {}).get("human_rejected"):
+                continue
             review=(quality or {}).get("quality_review") or {}
             if review.get("verdict") in ("background","rejected"):
                 # A lexical match cannot revive a quality-rejected observation.

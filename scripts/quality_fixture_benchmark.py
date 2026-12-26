@@ -9,7 +9,30 @@ Run from checkout with configured local Spark endpoint:
 from __future__ import annotations
 import json
 from behive.engine.spark_inference import inference_status, cloud_authorized
-from behive.engine.research_quality import review_batch, validate_review
+from behive.engine.research_quality import review_candidates
+
+
+def scope_fixtures():
+    """Independent arm / panel regression controls, without study-specific values or IDs."""
+    first = ("Figure 1C: Device A and Device B received coating Z or a matched untreated control. "
+             "Coating Z reduced heat loss in both devices relative to controls at 3 hours.")
+    second = ("Figure 2B: Device A alone was tested with coating Z versus untreated controls. "
+              "Its heat loss decreased by 17% at 6 hours relative to controls.")
+    return [
+        {"name":"background-exposure-in-both-arms","claim_id":8,
+         "claim":"Coating Z reduced heat loss in the devices.",
+         "source_text":"All devices received coating Z. The addition of insulation reduced heat loss compared with coating Z alone.",
+         "expected":"not_direct"},
+        {"name":"multi-device-panel-overreach","claim_id":9,
+         "claim":"Coating Z reduced heat loss by 17% at 6 hours in Device A and Device B.",
+         "source_text":first+" "+second,"quote":second,"expected":"not_direct"},
+        {"name":"appropriate-first-panel","claim_id":10,
+         "claim":"Coating Z reduced heat loss in Device A and Device B at 3 hours.",
+         "source_text":first+" "+second,"quote":first,"expected":"direct"},
+        {"name":"appropriate-second-panel","claim_id":11,
+         "claim":"Coating Z reduced heat loss in Device A by 17% at 6 hours.",
+         "source_text":first+" "+second,"quote":second,"expected":"direct"},
+    ]
 
 def main():
     if cloud_authorized() or not inference_status()["ready"]:
@@ -40,17 +63,21 @@ def main():
     cases=[]
     human="What human adult evidence links acetaminophen exposure to measured microbiome composition or diversity, including observational associations?"
     broad="What experimental or observational evidence links acetaminophen to microbiome diversity or bacterial growth in human, animal or in-vitro models?"
-    groups=[(human,fixtures[:3]),(broad,[fixtures[3],fixtures[5],fixtures[6]]),(human,[fixtures[4]])]
+    controls=scope_fixtures()
+    experiment="What is the effect of coating Z on heat loss in devices?"
+    groups=[(human,fixtures[:3]),(broad,[fixtures[3],fixtures[5],fixtures[6]]),(human,[fixtures[4]]),
+            (experiment,controls[:3]),(experiment,controls[3:])]
     for q,group in groups:
-        payload=[{"claim_id":f["claim_id"],"claim":f["claim"],"citation_quote":f["source_text"],
-                  "title":f["title"],"source_text":f["source_text"],"material_level":"full_text"} for f in group]
-        returned={r.get("claim_id"):r for r in review_batch(q,payload) if isinstance(r,dict)}
+        batch=[{"id":f["claim_id"],"claim":f["claim"],"quote":f.get("quote",f["source_text"]),
+                "title":f.get("title","Synthetic device study"),"body":f["source_text"],"level":"full_text"} for f in group]
+        returned=review_candidates(q,batch)
         for f in group:
-            review=returned.get(f["claim_id"],{"claim_id":f["claim_id"],"verdict":"rejected","reason":"missing review"})
-            result=validate_review(f["claim_id"],f["claim"],f["source_text"],f["source_text"],f["title"],q,"full_text",review)
+            result=returned[f["claim_id"]]
             actual="direct" if result["verdict"]=="direct" else "not_direct"
             cases.append({"case":f["name"],"expected":f["expected"],"actual":actual,
-                          "pass":actual==f["expected"],"reason":result["reason"]})
+                          "pass":actual==f["expected"],"reason":result["reason"],
+                          "scope_status":result["scope_check"]["status"],
+                          "checked_fields":result["scope_check"]["fields"] if actual!=f["expected"] else {}})
     print(json.dumps({"model":inference_status()["model"],"cases":cases,"passed":sum(r["pass"] for r in cases),
                       "total":len(cases)},indent=2))
     return 0 if all(r["pass"] for r in cases) else 1

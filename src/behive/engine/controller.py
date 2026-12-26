@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from hashlib import sha1
 
 from behive.engine.db import connect
+from behive.engine import dispatch_policy
 
 log = logging.getLogger(__name__)
 MAX_ACTIVE_BRANCHES = 40
@@ -66,7 +67,7 @@ CREATE TABLE IF NOT EXISTS hive_research_queries (
 CREATE INDEX IF NOT EXISTS idx_research_branches_state ON hive_research_branches(mission_id,status,priority DESC);
 CREATE INDEX IF NOT EXISTS idx_research_actions_queue ON hive_research_actions(mission_id,status,score DESC,queued_at);
 CREATE INDEX IF NOT EXISTS idx_research_changes_time ON hive_research_changes(mission_id,created_at DESC);
-"""
+""" + dispatch_policy.SCHEMA
 
 
 def ensure_schema(db=None) -> None:
@@ -81,6 +82,9 @@ def ensure_schema(db=None) -> None:
     db.execute("ALTER TABLE hive_questions ADD COLUMN IF NOT EXISTS attempts INTEGER DEFAULT 0")
     db.execute("ALTER TABLE hive_questions ADD COLUMN IF NOT EXISTS last_researched_at TIMESTAMPTZ")
     db.execute("ALTER TABLE hive_research_actions ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ")
+    db.execute("ALTER TABLE hive_sources ADD COLUMN IF NOT EXISTS is_primary BOOLEAN")
+    db.execute("ALTER TABLE hive_sources ADD COLUMN IF NOT EXISTS verification_status VARCHAR")
+    db.execute("ALTER TABLE hive_claims ADD COLUMN IF NOT EXISTS integrity_status VARCHAR DEFAULT 'unaudited'")
     if owned:
         db.close()
 
@@ -93,14 +97,15 @@ def _branch_id(mission_id: str, subject_type: str, subject_id: str) -> str:
 def _controller_anchor(db, mission_id: str) -> str:
     """Return the single root-question mission that owns a project's queue."""
     row = db.execute(
-        "SELECT m.project_id,q.parent_id FROM hive_missions m "
+        "SELECT m.project_id,q.parent_id,m.config->>'parent_mission' FROM hive_missions m "
         "LEFT JOIN hive_questions q ON q.id=m.question_id WHERE m.id=?", [mission_id]
     ).fetchone()
-    if not row or not row[0] or row[1] is None:
+    if not row or not row[0] or (row[1] is None and not any(row[2:])):
         return mission_id
     anchor = db.execute(
         "SELECT m.id FROM hive_missions m JOIN hive_questions q ON q.id=m.question_id "
-        "WHERE m.project_id=? AND q.parent_id IS NULL ORDER BY m.created_at DESC LIMIT 1",
+        "WHERE m.project_id=? AND q.parent_id IS NULL AND m.config->>'parent_mission' IS NULL "
+        "ORDER BY m.created_at DESC LIMIT 1",
         [row[0]],
     ).fetchone()
     return anchor[0] if anchor else mission_id
@@ -113,12 +118,16 @@ def _retire_child_controllers(db, mission_id: str) -> None:
     db.execute(
         "UPDATE hive_research_actions SET status='superseded',completed_at=NOW(),"
         "error_message='Retired: project queue is owned by root mission' "
-        "WHERE mission_id<>? AND mission_id IN (SELECT id FROM hive_missions WHERE project_id=?) "
-        "AND status IN ('queued','running','retrying')", [mission_id,project[0]],
+        "WHERE mission_id<>? AND mission_id IN (SELECT m.id FROM hive_missions m "
+        "JOIN hive_questions q ON q.id=m.question_id WHERE m.project_id=? "
+        "AND (q.parent_id IS NOT NULL OR m.config->>'parent_mission' IS NOT NULL)) "
+        "AND status IN ('queued','retrying')", [mission_id,project[0]],
     )
     db.execute(
         "UPDATE hive_research_branches SET status='satisfied',updated_at=NOW() "
-        "WHERE mission_id<>? AND mission_id IN (SELECT id FROM hive_missions WHERE project_id=?) "
+        "WHERE mission_id<>? AND mission_id IN (SELECT m.id FROM hive_missions m "
+        "JOIN hive_questions q ON q.id=m.question_id WHERE m.project_id=? "
+        "AND (q.parent_id IS NOT NULL OR m.config->>'parent_mission' IS NOT NULL)) "
         "AND status IN ('watching','searching','retrieving','extracting','verifying','hypothesis_testing','blocked')",
         [mission_id,project[0]],
     )
@@ -137,16 +146,31 @@ def _snapshot(db, mission_id: str) -> dict:
         ).fetchall()] or mission_ids
     counts = {}
     for key, table in (("sources", "hive_sources"), ("documents", "hive_content"),
-                       ("findings", "hive_claims"), ("nodes", "hive_discovery_nodes"),
+                       ("nodes", "hive_discovery_nodes"),
                        ("edges", "hive_discovery_edges"), ("frontiers", "hive_frontiers"),
                        ("hypotheses", "hive_hypothesis_paths")):
         counts[key] = db.execute(
             f"SELECT COUNT(*) FROM {table} WHERE mission_id=ANY(?)", [mission_ids]
         ).fetchone()[0]
+    counts["findings"] = db.execute(
+        "SELECT COUNT(DISTINCT c.id) FROM hive_findings f JOIN hive_claims c ON c.id=f.claim_id "
+        "JOIN hive_missions m ON m.id=c.mission_id AND m.project_id=f.project_id "
+        "JOIN hive_projects p ON p.id=m.project_id WHERE f.status='supported' AND m.id=ANY(?) "
+        + _ADMISSIBLE_CLAIM, [mission_ids],
+    ).fetchone()[0]
     return counts
 
 
-def _promote_supported_project_findings(db, mission_id: str) -> int:
+_ADMISSIBLE_CLAIM = """
+    AND c.integrity_status='supported' AND COALESCE(c.is_garbage,FALSE)=FALSE
+    AND (m.quality_metrics->>'quality_review_version' IS NULL OR c.quality_details->>'quality_verdict'='direct')
+    AND (p.agent_policy->>'primary_sources_required'='false' OR EXISTS (
+        SELECT 1 FROM hive_sources s WHERE s.mission_id=c.mission_id AND s.url=c.source_url
+          AND s.is_primary IS TRUE AND s.verification_status='registry_verified'))
+"""
+
+
+def _promote_supported_project_findings(db, mission_id: str, *, mission_only: bool = False) -> int | None:
     """Repair the claim-to-finding handoff for every linked project mission.
 
     Older/root runs and interrupted controller runs can contain citation-audited
@@ -154,28 +178,42 @@ def _promote_supported_project_findings(db, mission_id: str) -> int:
     only the project ledger, so leaving that gap makes a successful mission look
     like it discovered nothing.
     """
-    project = db.execute("SELECT project_id FROM hive_missions WHERE id=?", [mission_id]).fetchone()
-    project_id = project[0] if project else None
-    if not project_id:
-        return 0
-    rows = db.execute(
+    if mission_only:
+        scope, key = "m.id=?", mission_id
+    else:
+        project = db.execute("SELECT project_id FROM hive_missions WHERE id=?", [mission_id]).fetchone()
+        if not project or not project[0]:
+            return 0
+        scope, key = "m.project_id=?", project[0]
+    result = db.execute(
         "INSERT INTO hive_findings (project_id,question_id,claim_id,source_url,summary,confidence,novelty,status) "
         "SELECT m.project_id,m.question_id,c.id,c.source_url,c.claim,c.confidence,COALESCE(c.quality_score,.5),'supported' "
         "FROM hive_claims c JOIN hive_missions m ON m.id=c.mission_id "
-        "WHERE m.project_id=? AND m.question_id IS NOT NULL "
-        "AND c.integrity_status='supported' AND COALESCE(c.is_garbage,FALSE)=FALSE "
+        "JOIN hive_projects p ON p.id=m.project_id "
+        f"WHERE {scope} AND m.question_id IS NOT NULL AND m.status IN ('done','insufficient') "
+        + _ADMISSIBLE_CLAIM +
         "AND NOT EXISTS (SELECT 1 FROM hive_findings f WHERE f.project_id=m.project_id AND f.claim_id=c.id) "
-        "RETURNING id", [project_id]
-    ).fetchall()
-    return len(rows)
+        + ("" if mission_only else "RETURNING id"), [key]
+    )
+    # A handoff reads its own cumulative question count, so only the project
+    # repair pass needs to fetch the IDs newly inserted by this statement.
+    return None if mission_only else len(result.fetchall())
+
+
+def _mark_question_failure(db, action_id, terminal):
+    """Do not leave a crashed child apparently running or overwrite a user's pause."""
+    db.execute(
+        "UPDATE hive_questions SET status=?,updated_at=NOW() "
+        "WHERE mission_id=? AND status='researching'",
+        ["blocked" if terminal else "queued", f"question_action_{action_id}"],
+    )
 
 
 def _recover_stale_actions(db, mission_id: str | None = None) -> int:
     """Return orphaned controller work to the durable queue after a restart.
 
-    A controller worker has a hard 30 minute timeout. A running row older than
-    35 minutes therefore cannot still be healthy. Requeueing preserves its
-    attempt count and lets the idempotent child mission recovery path finish it.
+    A missing heartbeat for 35 minutes releases the running slot, but never
+    refunds a spent credit. A recovered retry must pass admission again.
     """
     mission_filter = "mission_id=? AND " if mission_id else ""
     params = [mission_id, STALE_ACTION_MINUTES] if mission_id else [STALE_ACTION_MINUTES]
@@ -187,10 +225,24 @@ def _recover_stale_actions(db, mission_id: str | None = None) -> int:
         "error_message='Recovered orphaned running action after worker restart' "
         f"WHERE {mission_filter}status='running' "
         "AND COALESCE(heartbeat_at,started_at) < NOW()-(?||' minutes')::interval "
-        "RETURNING id,branch_id",
+        "RETURNING id,branch_id,attempt,max_attempts",
         params,
     ).fetchall()
-    for action_id, branch_id in rows:
+    for action_id, branch_id, *attempts in rows:
+        if attempts:
+            _mark_question_failure(db, action_id, attempts[0] >= attempts[1])
+        if attempts and attempts[0] >= attempts[1]:
+            db.execute(
+                "UPDATE hive_research_actions SET status='failed',completed_at=NOW(),next_attempt_at=NULL,"
+                "error_message='Stale controller worker exhausted retries' WHERE id=? AND status='retrying'",
+                [action_id],
+            )
+            db.execute(
+                "UPDATE hive_research_branches SET status='blocked',retry_count=?,"
+                "reason='Stale controller worker exhausted retries',updated_at=NOW() WHERE id=?",
+                [attempts[0], branch_id],
+            )
+            continue
         db.execute(
             "UPDATE hive_research_branches SET status='watching',reason='Controller worker restarted; resuming from durable child mission',"
             "updated_at=NOW() WHERE id=?", [branch_id],
@@ -199,7 +251,7 @@ def _recover_stale_actions(db, mission_id: str | None = None) -> int:
 
 
 @contextmanager
-def _action_heartbeat(action_id: int, interval_seconds: int = 30):
+def _action_heartbeat(action_id: int, attempt: int, interval_seconds: int = 30):
     """Keep every controller action leased while any action type is executing."""
     stopped = threading.Event()
 
@@ -209,7 +261,7 @@ def _action_heartbeat(action_id: int, interval_seconds: int = 30):
             try:
                 db.execute(
                     "UPDATE hive_research_actions SET heartbeat_at=NOW() "
-                    "WHERE id=? AND status='running'", [action_id]
+                    "WHERE id=? AND status='running' AND attempt=?", [action_id, attempt]
                 )
             except Exception as exc:
                 log.warning("Controller heartbeat failed for action %s: %s", action_id, exc)
@@ -252,16 +304,8 @@ def _sync_branches(db, mission_id: str) -> int:
     mission = db.execute("SELECT project_id FROM hive_missions WHERE id=?", [mission_id]).fetchone()
     project_id = mission[0] if mission else None
     if project_id:
-        # Repair legacy questions whose intrinsic evidence score survived but whose
-        # status was later overwritten by incomplete child coverage.
-        db.execute(
-            "UPDATE hive_questions SET status='evidence_found',"
-            "confidence=GREATEST(COALESCE(confidence,0),COALESCE((evidence_completeness->>'score')::double precision,0)),"
-            "updated_at=NOW() WHERE project_id=? AND status IN ('open','queued') "
-            "AND COALESCE((evidence_completeness->>'findings')::integer,0)>0 "
-            "AND COALESCE((evidence_completeness->>'score')::double precision,0)>0",
-            [project_id],
-        )
+        # Prior observations survive a deliberate reopen. Do not turn an open
+        # question back into evidence_found merely because it has an old score.
         # Residual gap probes are recovery tasks, not permanent research goals.
         # Retire them once their parent reaches verified coverage.
         db.execute(
@@ -275,7 +319,7 @@ def _sync_branches(db, mission_id: str) -> int:
             "UPDATE hive_research_branches b SET status='satisfied',updated_at=NOW() "
             "FROM hive_questions q WHERE b.mission_id=? AND b.subject_type='question' "
             "AND b.subject_id=q.id AND q.project_id=? "
-            "AND (q.status IN ('evidence_found','covered','answered','paused','archived') OR (q.status='evidence_boundary' AND q.evidence_completeness->>'quality_review_version'='study-evidence-v1'))",
+            "AND q.status IN ('evidence_found','evidence_boundary','covered','answered','paused','archived')",
             [mission_id, project_id],
         )
         db.execute(
@@ -290,8 +334,7 @@ def _sync_branches(db, mission_id: str) -> int:
     # reactivating the parent here causes duplicate missions and starves them.
     questions = db.execute(
         "SELECT id,question,priority,confidence,status,kind FROM hive_questions WHERE project_id=? "
-        "AND status IN ('open','queued','researching','blocked','evidence_boundary') "
-        "AND NOT (status='evidence_boundary' AND COALESCE(evidence_completeness->>'quality_review_version','')='study-evidence-v1') "
+        "AND status IN ('open','queued','researching','blocked') "
         "ORDER BY priority DESC,depth,id",
         [project_id],
     ).fetchall() if project_id else []
@@ -310,14 +353,23 @@ def _sync_branches(db, mission_id: str) -> int:
                VALUES (?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT (id) DO UPDATE SET title=EXCLUDED.title,status=EXCLUDED.status,reason=EXCLUDED.reason,
                uncertainty=EXCLUDED.uncertainty,evidence_coverage=EXCLUDED.evidence_coverage,
-               priority=EXCLUDED.priority,updated_at=NOW()""",
+               priority=EXCLUDED.priority,updated_at=NOW()
+               WHERE hive_research_branches.retry_count<3
+                 AND hive_research_branches.status NOT IN ('exhausted','scheduled_revisit')""",
             [bid, mission_id, "question", qid, title, branch_status,
              branch_reason, 1-coverage, coverage, branch_priority],
         )
         synced += 1
+    db.execute(
+        "UPDATE hive_research_actions a SET status='superseded',completed_at=NOW(),"
+        "error_message='Frontier paused, deferred or closed' FROM hive_research_branches b "
+        "WHERE a.branch_id=b.id AND a.mission_id=? AND b.subject_type='frontier' "
+        "AND b.status IN ('scheduled_revisit','resolved','exhausted','satisfied') "
+        "AND a.status IN ('queued','retrying')", [mission_id],
+    )
     frontiers = db.execute(
         "SELECT id,title,frontier_type,rationale,scores,priority,status FROM hive_frontiers "
-        "WHERE mission_id=? AND status NOT IN ('archived','dismissed') ORDER BY priority DESC",
+        "WHERE mission_id=? AND status NOT IN ('archived','dismissed','resolved','paused') ORDER BY priority DESC",
         [mission_id],
     ).fetchall()
     for fid, title, ftype, rationale, scores, priority, status in frontiers:
@@ -416,7 +468,7 @@ def _score_question(db, question_id: str, mission_id: str | None) -> dict:
 
 
 def _propagate_question_state(db, question_id: str) -> None:
-    """Recompute parents from child coverage while preserving unresolved unknowns."""
+    """Roll up workflow separately; only the parent's own evidence can score it."""
     current = question_id
     for _ in range(20):
         parent = db.execute("SELECT parent_id FROM hive_questions WHERE id=?", [current]).fetchone()
@@ -428,21 +480,10 @@ def _propagate_question_state(db, question_id: str) -> None:
         active = sum(1 for status,_ in rows if status == 'researching')
         scores = [float((details or {}).get('score',0) or 0) for _,details in rows]
         aggregate = round(sum(scores)/len(scores),4) if scores else 0
-        own = db.execute("SELECT status,confidence,COALESCE(evidence_completeness,'{}'::jsonb) FROM hive_questions WHERE id=?", [parent_id]).fetchone()
-        own_status,own_confidence,own_details = own if own else ('open',0,{})
-        intrinsic=float((own_details or {}).get('score',0) or 0)
-        if covered == len(rows): parent_status='covered'
-        elif own_status in ('covered','answered'): parent_status='evidence_found'
-        elif own_status in ('evidence_found','evidence_boundary'): parent_status=own_status
-        elif intrinsic>0: parent_status='evidence_found'
-        elif active: parent_status='researching'
-        elif covered: parent_status='evidence_found'
-        else: parent_status='open'
-        displayed_confidence=max(float(own_confidence or 0),intrinsic,aggregate)
-        db.execute("UPDATE hive_questions SET status=?,confidence=?,evidence_completeness="
+        db.execute("UPDATE hive_questions SET evidence_completeness="
                    "COALESCE(evidence_completeness,'{}'::jsonb)||?::jsonb,updated_at=NOW() WHERE id=?",
-                   [parent_status, displayed_confidence, json.dumps({"child_coverage": aggregate,"children_covered": covered,
-                    "children_total": len(rows)}), parent_id])
+                   [json.dumps({"child_coverage": aggregate, "children_covered": covered,
+                                "children_researching": active, "children_total": len(rows)}), parent_id])
         current = parent_id
 
 
@@ -478,7 +519,8 @@ def finalize_question_mission(mission_id: str) -> dict:
     already_finalized = question[1] == mission_id and question[2] is not None
     question_status = completeness["status"]
     db.execute(
-        "UPDATE hive_questions SET mission_id=?,status=?,confidence=?,"
+        "UPDATE hive_questions SET mission_id=?,status=CASE WHEN status IN ('paused','archived') "
+        "THEN status ELSE ? END,confidence=?,"
         "evidence_completeness=?::jsonb,attempts=attempts+?,last_researched_at=NOW(),"
         "updated_at=NOW() WHERE id=?",
         [mission_id, question_status, completeness["score"], json.dumps(completeness),
@@ -491,13 +533,7 @@ def finalize_question_mission(mission_id: str) -> dict:
         "WHERE f.claim_id=c.id AND f.project_id=? AND COALESCE(c.is_garbage,FALSE)=TRUE "
         "AND f.status<>'superseded'", [project_id],
     )
-    db.execute(
-        "INSERT INTO hive_findings (project_id,question_id,claim_id,source_url,summary,confidence,novelty,status) "
-        "SELECT ?,?,c.id,c.source_url,c.claim,c.confidence,COALESCE(c.quality_score,.5),'supported' "
-        "FROM hive_claims c WHERE c.mission_id=? AND c.integrity_status='supported' AND COALESCE(c.is_garbage,FALSE)=FALSE "
-        "AND NOT EXISTS (SELECT 1 FROM hive_findings f WHERE f.question_id=? AND f.claim_id=c.id)",
-        [project_id, question_id, mission_id, question_id],
-    )
+    _promote_supported_project_findings(db, mission_id, mission_only=True)
     promoted = db.execute(
         "SELECT COUNT(*) FROM hive_findings WHERE project_id=? AND question_id=? "
         "AND status NOT IN ('contradicted','superseded')",
@@ -537,9 +573,13 @@ def _expand_residual_unknowns(db, project_id: str, question_id: str, question: s
         return 0
     policy_row = db.execute("SELECT agent_policy FROM hive_projects WHERE id=?", [project_id]).fetchone()
     policy = policy_row[0] if policy_row and policy_row[0] else {}
-    depth_row = db.execute("SELECT depth FROM hive_questions WHERE id=?", [question_id]).fetchone()
-    depth = int(depth_row[0] or 0) if depth_row else 0
-    if not policy.get("approval_new_branches", True) or depth >= int(policy.get("max_depth",5)):
+    if policy.get("approval_new_branches", True):
+        return 0
+    depth_row = db.execute("SELECT depth,status FROM hive_questions WHERE id=?", [question_id]).fetchone()
+    if not depth_row or depth_row[1] in ("paused", "archived"):
+        return 0
+    depth = int(depth_row[0] or 0)
+    if depth >= int(policy.get("max_depth",5)):
         return 0
     templates = {
         "Fewer than 3 supported findings": f"What additional independently sourced findings directly bear on: {question}",
@@ -560,13 +600,15 @@ def _expand_residual_unknowns(db, project_id: str, question_id: str, question: s
     return added
 
 
-def _research_question(mission_id: str, branch_id: str, action_id: int) -> dict:
+def _research_question(mission_id: str, branch_id: str, action_id: int, *, primary_sources_required: bool = True) -> dict:
     """Research one queued question and retain its own evidence mission."""
     db = connect()
     row = db.execute(
-        "SELECT b.subject_id,b.title,m.project_id FROM hive_research_branches b "
-        "JOIN hive_missions m ON m.id=b.mission_id WHERE b.id=? AND b.subject_type='question'",
-        [branch_id],
+        "SELECT b.subject_id,q.question,m.project_id FROM hive_research_branches b "
+        "JOIN hive_missions m ON m.id=b.mission_id JOIN hive_questions q "
+        "ON q.id=b.subject_id AND q.project_id=m.project_id "
+        "WHERE b.id=? AND b.mission_id=? AND b.subject_type='question'",
+        [branch_id, mission_id],
     ).fetchone()
     if not row:
         db.close()
@@ -576,24 +618,36 @@ def _research_question(mission_id: str, branch_id: str, action_id: int) -> dict:
     depth, scale = (4, 80) if cloud_authorized() else (1, 10)
     child_id = f"question_action_{action_id}"
     existing = db.execute(
-        "SELECT status,(SELECT COUNT(*) FROM hive_claims WHERE mission_id=?) FROM hive_missions WHERE id=?",
+        "SELECT status,(SELECT COUNT(*) FROM hive_claims WHERE mission_id=? AND NOT COALESCE(is_garbage,FALSE)) "
+        "FROM hive_missions WHERE id=?",
         [child_id, child_id],
     ).fetchone()
     if existing and existing[0] in ("done", "insufficient"):
         db.close()
+        # A prior worker may have died after saving the mission but before
+        # attaching its evidence. Finalization is idempotent and does not search.
+        finalize_question_mission(child_id)
         return {"child_mission_id": child_id, "question_id": question_id,
                 "status": existing[0], "claims": existing[1], "reused": True}
     db.execute(
         "INSERT INTO hive_missions (id,topic,status,phase,config,project_id,question_id,created_at) "
         "VALUES (?,?,'queued','queued',?::jsonb,?,?,NOW()) ON CONFLICT (id) DO NOTHING",
-        [child_id, question, json.dumps({"depth": depth, "scale": scale, "parent_mission": mission_id}),
+        [child_id, question, json.dumps({"depth": depth, "scale": scale, "parent_mission": mission_id,
+                                        "primary_sources_required": primary_sources_required}),
          project_id, question_id],
     )
-    db.execute("UPDATE hive_questions SET mission_id=?,status='researching',updated_at=NOW() WHERE id=?",
-               [child_id, question_id])
+    started = db.execute("UPDATE hive_questions SET mission_id=?,status='researching',updated_at=NOW() "
+                         "WHERE id=? AND status NOT IN ('paused','archived') RETURNING id",
+                         [child_id, question_id]).fetchone()
+    if not started:
+        db.execute("UPDATE hive_missions SET status='cancelled',phase='cancelled' WHERE id=? AND status='queued'",
+                   [child_id])
+        db.close()
+        return {"child_mission_id": child_id, "question_id": question_id, "status": "cancelled"}
     db.commit()
     db.close()
     env = {**os.environ, "BEHIVE_MISSION_ID": child_id, "PYTHONUNBUFFERED": "1",
+           "BEHIVE_PRIMARY_SOURCES_REQUIRED": "1" if primary_sources_required else "0",
            "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     if not cloud_authorized():
         env["BEHIVE_COMPACT_REPORT"] = "1"
@@ -606,7 +660,8 @@ def _research_question(mission_id: str, branch_id: str, action_id: int) -> dict:
     audit_result = audit_mission(child_id, 100, only_unaudited=True)
     db = connect()
     result = db.execute(
-        "SELECT status,(SELECT COUNT(*) FROM hive_claims WHERE mission_id=?) FROM hive_missions WHERE id=?",
+        "SELECT status,(SELECT COUNT(*) FROM hive_claims WHERE mission_id=? AND NOT COALESCE(is_garbage,FALSE)) "
+        "FROM hive_missions WHERE id=?",
         [child_id, child_id],
     ).fetchone() or ("error", 0)
     child_status, claims = result
@@ -615,18 +670,14 @@ def _research_question(mission_id: str, branch_id: str, action_id: int) -> dict:
     completeness = _score_question(db, question_id, child_id)
     question_status = completeness["status"] if child_status in ("done", "insufficient") else "blocked"
     db.execute(
-        "UPDATE hive_questions SET status=?,confidence=?,evidence_completeness=?::jsonb,"
+        "UPDATE hive_questions SET status=CASE WHEN status IN ('paused','archived') THEN status ELSE ? END,"
+        "confidence=?,evidence_completeness=?::jsonb,"
         "attempts=attempts+1,last_researched_at=NOW(),updated_at=NOW() WHERE id=?",
         [question_status, completeness["score"], json.dumps(completeness), question_id],
     )
-    db.execute(
-        "INSERT INTO hive_findings (project_id,question_id,claim_id,source_url,summary,confidence,novelty,status) "
-        "SELECT ?,?,c.id,c.source_url,c.claim,c.confidence,COALESCE(c.quality_score,.5),'supported' "
-        "FROM hive_claims c WHERE c.mission_id=? AND c.integrity_status='supported' AND COALESCE(c.is_garbage,FALSE)=FALSE "
-        "AND NOT EXISTS (SELECT 1 FROM hive_findings f WHERE f.question_id=? AND f.claim_id=c.id)",
-        [project_id, question_id, child_id, question_id],
-    )
-    expanded = _expand_residual_unknowns(db, project_id, question_id, question, completeness)
+    _promote_supported_project_findings(db, child_id, mission_only=True)
+    expanded = (_expand_residual_unknowns(db, project_id, question_id, question, completeness)
+                if child_status in ("done", "insufficient") else 0)
     _propagate_question_state(db, question_id)
     db.commit()
     db.close()
@@ -635,8 +686,8 @@ def _research_question(mission_id: str, branch_id: str, action_id: int) -> dict:
         consolidate_project(project_id)
     from behive.engine.discovery_paths import sync_path_states
     sync_path_states(project_id)
-    if proc.returncode != 0:
-        raise RuntimeError(f"Question research worker exited {proc.returncode}: {proc.stdout[-600:]}")
+    if proc.returncode != 0 or child_status not in ("done", "insufficient"):
+        raise RuntimeError(f"Question worker exited {proc.returncode} with status {child_status}: {proc.stdout[-600:]}")
     return {"child_mission_id": child_id, "question_id": question_id,
             "status": child_status, "claims": claims, "completeness": completeness,
             "new_questions": expanded, "citation_audit": audit_result}
@@ -697,7 +748,7 @@ def reconcile(mission_id: str, trigger: str = "controller") -> dict:
     branches = db.execute(
         "SELECT id,subject_id,title,status,reason,uncertainty,evidence_coverage,priority,retry_count,"
         "duplicate_streak,no_progress_cycles FROM hive_research_branches WHERE mission_id=? "
-        "AND status IN ('watching','searching','retrieving','extracting','verifying','hypothesis_testing','blocked') "
+        "AND retry_count<3 AND status IN ('watching','searching','retrieving','extracting','verifying','hypothesis_testing','blocked') "
         "ORDER BY priority DESC,created_at LIMIT ?", [mission_id, MAX_ACTIVE_BRANCHES]
     ).fetchall()
     queued = 0
@@ -748,35 +799,144 @@ def reconcile(mission_id: str, trigger: str = "controller") -> dict:
             "before": before, "after": after}
 
 
+def _claim_action(db, mission_id, trigger, question_ids, synthesis_key):
+    """Re-check eligibility under the project lock, after potentially slow reconciliation."""
+    with dispatch_policy.admission(db, mission_id, trigger) as (run, policy):
+        if not policy["allowed"]:
+            return policy, None
+        # A manual selection can sit beyond the top 40 queued branches. Claim
+        # only that open question, without displacing or restarting pending work.
+        if trigger in dispatch_policy.MANUAL_TRIGGERS and question_ids:
+            run(
+                """INSERT INTO hive_research_actions
+                   (mission_id,branch_id,action_type,rationale,score,fingerprint)
+                   SELECT b.mission_id,b.id,'research_question','Explicitly selected question',1,
+                          'selected:'||b.id||':'||txid_current()::text
+                   FROM hive_research_branches b JOIN hive_questions q ON q.id=b.subject_id
+                   WHERE b.mission_id=? AND b.subject_type='question' AND b.subject_id=ANY(?)
+                     AND b.retry_count<3 AND q.project_id=? AND q.status IN ('open','queued')
+                     AND NOT EXISTS (SELECT 1 FROM hive_research_actions a WHERE a.branch_id=b.id
+                                     AND a.status IN ('queued','retrying','running'))
+                   ORDER BY b.priority DESC LIMIT 1""",
+                [mission_id, question_ids, policy["project_id"]],
+            )
+        if trigger not in dispatch_policy.MANUAL_TRIGGERS and question_ids is None:
+            run(
+                "UPDATE hive_research_actions SET status='superseded',completed_at=NOW(),"
+                "error_message='Evidence snapshot changed or already synthesized' "
+                "WHERE mission_id=? AND action_type='synthesize_paths' AND status IN ('queued','retrying') "
+                "AND fingerprint IS DISTINCT FROM ?",
+                [mission_id, "synthesis:" + synthesis_key if synthesis_key else None],
+            )
+        if synthesis_key:
+            run(
+                """INSERT INTO hive_research_actions(mission_id,action_type,rationale,score,fingerprint)
+                   SELECT ?,'synthesize_paths','Explore connections across newly reviewed findings',.9,?
+                   WHERE (SELECT COUNT(*) FROM hive_research_actions WHERE mission_id=?
+                          AND status IN ('queued','retrying')) < ?
+                   ON CONFLICT (mission_id,fingerprint) DO NOTHING""",
+                [mission_id, "synthesis:" + synthesis_key, mission_id, MAX_PENDING_ACTIONS],
+            )
+        row = run(
+            """SELECT a.id,a.branch_id,a.action_type,a.rationale,a.attempt+1,a.max_attempts,b.title
+               FROM hive_research_actions a LEFT JOIN hive_research_branches b ON b.id=a.branch_id
+               WHERE a.mission_id=? AND a.status IN ('queued','retrying') AND a.attempt<a.max_attempts
+                 AND (a.next_attempt_at IS NULL OR a.next_attempt_at<=NOW())
+                 AND (a.action_type<>'synthesize_paths' OR a.fingerprint=?)
+                 AND (a.action_type<>'research_question' OR (
+                      EXISTS (SELECT 1 FROM hive_questions q WHERE q.id=b.subject_id AND q.project_id=?
+                              AND q.depth<=?
+                              AND q.status IN ('open','queued','researching','blocked'))
+                      AND NOT EXISTS (SELECT 1 FROM hive_research_actions busy
+                                      JOIN hive_research_branches other ON other.id=busy.branch_id
+                                      WHERE busy.status='running' AND other.subject_type='question'
+                                        AND other.subject_id=b.subject_id)))
+                 AND (? OR (a.action_type='research_question' AND b.subject_type='question'
+                            AND b.subject_id=ANY(?)))
+               ORDER BY (a.score + LEAST(.5,EXTRACT(EPOCH FROM (NOW()-a.queued_at))/3600*.03)) DESC,
+                        a.queued_at LIMIT 1 FOR UPDATE OF a SKIP LOCKED""",
+            [mission_id, "synthesis:" + synthesis_key if synthesis_key else None,
+             policy["project_id"], int(policy.get("max_depth",5)), question_ids is None, question_ids or []],
+        ).fetchone()
+        if not row:
+            return policy, None
+        action_id, branch_id, action_type, _, attempt, _, _ = row
+        if action_type == "research_question":
+            # An approved child can wait in the queue while its source is
+            # corrected, withdrawn or paused. Re-check before charging a credit.
+            origin = run("""SELECT d.id,d.research_plan,d.finding_id,d.claim_id,d.source_question_id,
+                                   d.status,p.root_question
+                            FROM hive_discovery_paths d JOIN hive_projects p ON p.id=d.project_id
+                            JOIN hive_research_branches b ON b.subject_id=d.child_question_id
+                            WHERE b.id=? AND d.project_id=?""", [branch_id,policy["project_id"]]).fetchone()
+            if origin:
+                from behive.engine.branch_synthesis import references_current
+                from types import SimpleNamespace
+                path_id,plan,fid,cid,parent,status,root = origin
+                if status in ("deferred","resolved","archived") or not plan or plan.get("root_question")!=root or not references_current(
+                        SimpleNamespace(execute=run),policy["project_id"],plan,fid,cid,parent):
+                    run("""UPDATE hive_research_actions SET status='superseded',completed_at=NOW(),
+                           error_message='Path inactive or evidence needs rechecking' WHERE id=?""",[action_id])
+                    run("""UPDATE hive_questions SET status='paused',updated_at=NOW()
+                           WHERE project_id=? AND id=(SELECT child_question_id FROM hive_discovery_paths WHERE id=?)
+                           AND status IN ('open','queued','researching','blocked')""",[policy["project_id"],path_id])
+                    return {**policy,"allowed":False,"reason":"path_needs_review",
+                            "message":"Path paused: check both source questions and their evidence before resuming."}, None
+        dispatch_policy.reserve(run, policy, action_id, attempt)
+        run("UPDATE hive_research_actions SET status='running',attempt=?,started_at=NOW(),heartbeat_at=NOW(),"
+            "next_attempt_at=NULL,error_message=NULL WHERE id=?", [attempt, action_id])
+        if branch_id:
+            run("UPDATE hive_research_branches SET status=?,last_action=?,last_checked_at=NOW(),updated_at=NOW() WHERE id=?",
+                ["hypothesis_testing" if action_type == "evolve_hypotheses" else "verifying", action_type, branch_id])
+        return policy, row
+
+
+def _policy_block(mission_id, policy):
+    return {"mission_id": mission_id, "status": "blocked", "reason": policy["reason"],
+            "message": policy["message"], "policy": policy}
+
+
+def _progress(before: dict, after: dict, action_type: str, result: dict) -> int:
+    """Retrieval volume alone must not reset the diminishing-returns counter."""
+    progress = sum(max(0, after.get(key, 0) - before.get(key, 0))
+                   for key in ("findings", "nodes", "edges", "frontiers", "hypotheses"))
+    if action_type == "synthesize_paths":
+        progress += int(result.get("generated", 0))
+    return progress
+
+
 def _run_next_action_locked(mission_id: str, trigger: str = "continuous", question_ids: list[str] | None = None) -> dict:
     """Claim and execute an action while the caller owns the mission lease."""
+    with connect() as db:
+        ensure_schema(db)
+        _recover_stale_actions(db, mission_id)
+        policy = dispatch_policy.policy_state(db, mission_id, trigger)
+    if not policy["allowed"]:
+        return _policy_block(mission_id, policy)
     reconcile_result = reconcile(mission_id, trigger)
-    db = connect(); ensure_schema(db)
-    row = db.execute(
-        """SELECT a.id,a.branch_id,a.action_type,a.rationale,a.attempt
-           FROM hive_research_actions a
-           WHERE a.mission_id=? AND a.status IN ('queued','retrying')
-             AND (a.next_attempt_at IS NULL OR a.next_attempt_at<=NOW())
-             AND (? OR (a.action_type='research_question' AND EXISTS (
-                 SELECT 1 FROM hive_research_branches b WHERE b.id=a.branch_id
-                 AND b.subject_type='question' AND b.subject_id=ANY(?))))
-           ORDER BY (a.score + LEAST(.5,EXTRACT(EPOCH FROM (NOW()-a.queued_at))/3600*.03)) DESC,
-                    a.queued_at LIMIT 1 FOR UPDATE SKIP LOCKED""", [mission_id, question_ids is None, question_ids or []]
-    ).fetchone()
+    synthesis_key = ""
+    if trigger not in dispatch_policy.MANUAL_TRIGGERS and question_ids is None:
+        from behive.engine.discovery_paths import needs_path_synthesis
+        synthesis_key = needs_path_synthesis(mission_id, policy["project_id"])
+    with connect() as db:
+        policy, row = _claim_action(db, mission_id, trigger, question_ids, synthesis_key)
+    if not policy["allowed"]:
+        return _policy_block(mission_id, policy)
     if not row:
-        db.close(); return {**reconcile_result, "status": "idle", "reason": "No actionable branch"}
-    action_id, branch_id, action_type, rationale, attempt = row
-    title_row = db.execute("SELECT title FROM hive_research_branches WHERE id=?", [branch_id]).fetchone()
-    title = title_row[0] if title_row else action_type.replace("_", " ")
-    db.execute("UPDATE hive_research_actions SET status='running',attempt=attempt+1,started_at=NOW(),heartbeat_at=NOW() WHERE id=?", [action_id])
-    db.execute("UPDATE hive_research_branches SET status=?,last_action=?,last_checked_at=NOW(),updated_at=NOW() WHERE id=?",
-               ["hypothesis_testing" if action_type == "evolve_hypotheses" else "verifying", action_type, branch_id])
-    db.commit(); db.close()
+        return {**reconcile_result, "status": "idle", "reason": "No actionable branch", "policy": policy}
+    action_id, branch_id, action_type, rationale, attempt, max_attempts, title = row
+    title = title or action_type.replace("_", " ")
     before = reconcile_result["after"]
     try:
-        with _action_heartbeat(action_id):
+        with _action_heartbeat(action_id, attempt):
             if action_type == "research_question":
-                result = _research_question(mission_id, branch_id, action_id)
+                result = _research_question(mission_id, branch_id, action_id,
+                                            primary_sources_required=policy["primary_sources_required"])
+            elif action_type == "synthesize_paths":
+                from behive.engine.discovery_paths import activate_ranked, synthesize_project_paths
+                result = synthesize_project_paths(mission_id, policy["project_id"], expected_fingerprint=synthesis_key)
+                if result.get("generated"):
+                    result["activation"] = activate_ranked(mission_id, limit=3, require_continuous=True)
             elif action_type == "refresh_evidence_map":
                 from behive.engine.frontier import run_frontier_cycle
                 result = run_frontier_cycle(mission_id, trigger=f"controller:{trigger}")
@@ -787,13 +947,20 @@ def _run_next_action_locked(mission_id: str, trigger: str = "continuous", questi
                 from behive.engine.evolution import audit_graph
                 result = audit_graph(mission_id)
         db = connect(); after = _snapshot(db, mission_id)
-        progress = sum(max(0, after[k]-before.get(k, 0)) for k in after)
-        db.execute("UPDATE hive_research_actions SET status='complete',result=?::jsonb,completed_at=NOW() WHERE id=?",
-                   [json.dumps(result), action_id])
+        progress = _progress(before, after, action_type, result)
+        completed = db.execute(
+            "UPDATE hive_research_actions SET status='complete',result=?::jsonb,completed_at=NOW() "
+            "WHERE id=? AND status='running' AND attempt=? RETURNING id",
+            [json.dumps(result), action_id, attempt],
+        ).fetchone()
+        if not completed:
+            db.close()
+            return {"mission_id": mission_id, "action_id": action_id, "status": "lease_lost"}
         db.execute("UPDATE hive_research_branches SET status='watching',"
                    "no_progress_cycles=CASE WHEN ? THEN 0 ELSE no_progress_cycles+1 END,"
                    "duplicate_streak=CASE WHEN ? THEN 0 ELSE duplicate_streak+1 END,"
-                   "retry_count=0,updated_at=NOW() WHERE id=?",
+                   "retry_count=0,updated_at=NOW() WHERE id=? "
+                   "AND status NOT IN ('scheduled_revisit','resolved','exhausted','satisfied')",
                    [bool(progress), bool(progress), branch_id])
         _record_change(db, mission_id, "action_complete", f"{action_type.replace('_',' ').title()}: {title}",
                        f"{progress} new graph objects; {rationale}", before, after, .75 if progress else .4, branch_id)
@@ -807,17 +974,27 @@ def _run_next_action_locked(mission_id: str, trigger: str = "continuous", questi
                 "action_type": action_type, "progress": progress, "result": result}
     except Exception as exc:
         db = connect()
-        attempt_now = int(attempt or 0) + 1
-        terminal = attempt_now >= 3
-        db.execute("UPDATE hive_research_actions SET status=?,error_message=?,next_attempt_at="
-                   "CASE WHEN ? THEN NULL ELSE NOW()+(POWER(2,?)||' minutes')::interval END WHERE id=?",
-                   ["failed" if terminal else "retrying", str(exc)[:1200], terminal, attempt_now, action_id])
-        db.execute("UPDATE hive_research_branches SET status=?,retry_count=retry_count+1,reason=?,updated_at=NOW() WHERE id=?",
-                   ["blocked" if terminal else "watching", f"{action_type} failed: {str(exc)[:500]}", branch_id])
+        terminal = attempt >= max_attempts
+        failed = db.execute(
+            "UPDATE hive_research_actions SET status=?,error_message=?,next_attempt_at="
+            "CASE WHEN ? THEN NULL ELSE NOW()+(POWER(2,?)||' minutes')::interval END,"
+            "completed_at=CASE WHEN ? THEN NOW() ELSE NULL END "
+            "WHERE id=? AND status='running' AND attempt=? RETURNING id",
+            ["failed" if terminal else "retrying", str(exc)[:1200], terminal, attempt, terminal, action_id, attempt],
+        ).fetchone()
+        if not failed:
+            db.close()
+            raise
+        _mark_question_failure(db, action_id, terminal)
+        db.execute("UPDATE hive_research_branches SET status=?,retry_count=?,reason=?,updated_at=NOW() WHERE id=?",
+                   ["blocked" if terminal else "watching", attempt, f"{action_type} failed: {str(exc)[:500]}", branch_id])
         _record_change(db, mission_id, "action_failed", f"Action failed: {title}", str(exc)[:1000],
-                       {"attempt": attempt_now-1}, {"attempt": attempt_now, "terminal": terminal}, .8, branch_id)
+                       {"attempt": attempt-1}, {"attempt": attempt, "terminal": terminal}, .8, branch_id)
         db.commit(); db.close()
-        raise
+        return {"mission_id": mission_id, "status": "failed" if terminal else "retrying",
+                "reason": "retries_exhausted" if terminal else "worker_error",
+                "message": f"{action_type} attempt {attempt}/{max_attempts}: {str(exc)[:500]}",
+                "action_id": action_id, "action_type": action_type, "recoverable": not terminal}
 
 
 def run_next_action(mission_id: str, trigger: str = "continuous", question_ids: list[str] | None = None) -> dict:
@@ -867,36 +1044,35 @@ def get_controller_state(mission_id: str) -> dict:
         "SELECT status,COUNT(*) FROM hive_research_actions WHERE mission_id=? GROUP BY status", [mission_id]
     ).fetchall()
     status_counts = {r[0]: r[1] for r in status_rows}
-    oldest_pending = db.execute(
-        "SELECT MIN(queued_at) FROM hive_research_actions WHERE mission_id=? AND status IN ('queued','retrying')",
+    oldest_pending, next_retry = db.execute(
+        "SELECT MIN(queued_at),MIN(next_attempt_at AT TIME ZONE current_setting('TimeZone')) "
+        "FROM hive_research_actions WHERE mission_id=? AND status IN ('queued','retrying')",
         [mission_id],
-    ).fetchone()[0]
+    ).fetchone()
     elapsed_row = db.execute(
         "SELECT EXTRACT(EPOCH FROM (NOW()-MAX(completed_at))) FROM hive_research_actions "
         "WHERE mission_id=? AND status='complete'", [mission_id]
     ).fetchone()
     elapsed = float(elapsed_row[0]) if elapsed_row and elapsed_row[0] is not None else None
     cooldown_seconds = max(0, int(300-elapsed)) if elapsed is not None else 0
-    policy_row = db.execute(
-        "SELECT p.agent_policy FROM hive_projects p JOIN hive_missions m "
-        "ON m.project_id=p.id WHERE m.id=? LIMIT 1", [mission_id]
-    ).fetchone()
-    policy = policy_row[0] if policy_row and policy_row[0] else {}
+    policy = dispatch_policy.policy_state(db, mission_id)
     running_count = status_counts.get("running", 0)
     pending_count = status_counts.get("queued",0)+status_counts.get("retrying",0)
-    if policy.get("autonomy") != "continuous" or policy.get("status") != "running":
-        continuous_state = "paused"
-    elif running_count:
+    if running_count:
         continuous_state = "running"
+    elif not policy["allowed"]:
+        continuous_state = "paused" if policy["reason"] == "paused" else "blocked"
     elif pending_count and cooldown_seconds:
         continuous_state = "cooldown"
     elif pending_count:
         continuous_state = "ready"
+    elif any(branch[4] == "blocked" for branch in branches):
+        continuous_state = "blocked"
     else:
         continuous_state = "monitoring"
     db.close()
     return {
-        "mission_id": mission_id,
+        "mission_id": mission_id, "policy": policy,
         "branches": [{"id":r[0],"subject_type":r[1],"subject_id":r[2],"title":r[3],"status":r[4],"reason":r[5],
                       "uncertainty":r[6],"evidence_coverage":r[7],"priority":r[8],"retry_count":r[9],
                       "duplicate_streak":r[10],"no_progress_cycles":r[11],"last_action":r[12],
@@ -907,7 +1083,8 @@ def get_controller_state(mission_id: str) -> dict:
                      "started_at":r[15],"completed_at":r[16]} for r in actions],
         "changes": [{"id":r[0],"branch_id":r[1],"type":r[2],"headline":r[3],"detail":r[4],"before":r[5],
                      "after":r[6],"importance":r[7],"created_at":r[8]} for r in changes],
-        "metrics": {"statuses": status_counts, "pending": pending_count,
+        "metrics": {"statuses": status_counts, "pending": pending_count, "next_retry_at": next_retry,
+                    "blocked_branches": sum(1 for branch in branches if branch[4] == "blocked"),
                     "completed": status_counts.get("complete",0), "failed": status_counts.get("failed",0),
                     "superseded": status_counts.get("superseded",0), "oldest_pending_at": oldest_pending,
                     "queue_limit": MAX_PENDING_ACTIONS, "continuous_state": continuous_state,

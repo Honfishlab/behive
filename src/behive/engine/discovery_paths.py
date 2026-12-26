@@ -7,12 +7,19 @@ import re
 from hashlib import sha1
 
 from behive.engine.db import connect
+from behive.engine.branch_synthesis import (
+    SCHEMA as SYNTHESIS_SCHEMA,
+    needs_path_synthesis as needs_path_synthesis,
+    references_current,
+    synthesize_project_paths as synthesize_project_paths,
+)
 
 PATH_TYPES = (
     "adjacent_system", "downstream_consequence", "cross_domain", "intervention_opportunity",
     "convergence", "scale_shift", "emerging_signal", "population_context",
     "unexplained_link", "practical_direction", "mechanism", "boundary", "modifier",
     "contradiction", "translation", "combination", "measurement", "missing_link", "replication",
+    "cross_branch",
 )
 MAX_ACTIVE_PATHS = 6
 EXPLORATION_STRATEGY_VERSION = 2
@@ -38,7 +45,7 @@ CREATE INDEX IF NOT EXISTS idx_discovery_paths_rank
  ON hive_discovery_paths(project_id,status,discovery_score DESC);
 CREATE INDEX IF NOT EXISTS idx_discovery_paths_question
  ON hive_discovery_paths(child_question_id);
-"""
+""" + SYNTHESIS_SCHEMA
 
 
 def ensure_schema(db=None) -> None:
@@ -179,21 +186,24 @@ def retire_unstarted_narrow_paths(project_id: str) -> dict:
 def generate_paths(mission_id: str, project_id: str | None = None, limit: int = 12) -> dict:
     """Create two traceable, typed discovery paths per finding, within a hard cap."""
     db = connect(); ensure_schema(db)
-    if not project_id:
-        row = db.execute("SELECT project_id FROM hive_missions WHERE id=?", [mission_id]).fetchone()
-        project_id = row[0] if row else None
-    if not project_id:
+    row = db.execute("SELECT p.id,p.root_question FROM hive_missions m JOIN hive_projects p "
+                     "ON p.id=m.project_id WHERE m.id=?", [mission_id]).fetchone()
+    if not row or (project_id is not None and row[0] != project_id):
         db.close(); return {"generated":0, "reason":"Mission is not linked to a project"}
+    project_id, topic = row
     db.close()
     retired = retire_unstarted_narrow_paths(project_id)
     db = connect(); ensure_schema(db)
-    topic_row = db.execute("SELECT topic FROM hive_missions WHERE id=?", [mission_id]).fetchone()
-    topic = topic_row[0] if topic_row else ""
     rows = db.execute(
         "SELECT f.id,f.claim_id,f.question_id,f.summary,f.confidence,f.novelty "
-        "FROM hive_findings f WHERE f.project_id=? AND f.status NOT IN ('contradicted','superseded') "
+        "FROM hive_findings f JOIN hive_questions q ON q.id=f.question_id AND f.project_id=q.project_id "
+        "JOIN hive_claims c ON c.id=f.claim_id AND c.claim=f.summary AND c.source_url=f.source_url "
+        "JOIN hive_missions m ON m.id=c.mission_id AND m.project_id=q.project_id AND m.question_id=q.id "
+        "WHERE f.project_id=? AND f.status='supported' AND q.status NOT IN ('paused','archived') "
+        "AND c.integrity_status='supported' AND NOT COALESCE(c.is_garbage,FALSE) "
+        "AND c.quality_details->>'quality_verdict'='direct' AND m.topic=q.question "
         "ORDER BY COALESCE(f.novelty,0) DESC,COALESCE(f.confidence,0) DESC LIMIT ?",
-        [project_id, max(1, limit)],
+        [project_id, min(12,max(1, limit))],
     ).fetchall()
     all_terms = [_words(r[3]) for r in rows]
     generated = 0
@@ -229,65 +239,112 @@ def generate_paths(mission_id: str, project_id: str | None = None, limit: int = 
                 "rationale=EXCLUDED.rationale,discovery_score=EXCLUDED.discovery_score,"
                 "competing_explanations=EXCLUDED.competing_explanations,"
                 "research_plan=EXCLUDED.research_plan,updated_at=NOW() "
+                "WHERE hive_discovery_paths.status='proposed' AND hive_discovery_paths.child_question_id IS NULL "
                 "RETURNING id",
                 [path_id,mission_id,project_id,finding_id,claim_id,question_id,path_type,question,rationale,
                  uncertainty,impact,connection,testability,availability,cost,duplication,score,
-                 json.dumps(_explanations(claim)),json.dumps(_plan(path_type,question,claim,topic))],
+                 json.dumps(_explanations(claim)),json.dumps({**_plan(path_type,question,claim,topic),
+                                                            "root_question": topic})],
             ).fetchone()
             generated += bool(result)
     db.commit(); db.close()
     return {"mission_id":mission_id,"project_id":project_id,"generated":generated,"retired":retired}
 
 
-def activate_path(path_id: str) -> dict:
-    """Turn a proposed path into a question-tree branch exactly once."""
-    db = connect(); ensure_schema(db)
-    row = db.execute(
-        "SELECT project_id,source_question_id,question,path_type,status,child_question_id "
-        "FROM hive_discovery_paths WHERE id=?", [path_id]
-    ).fetchone()
-    if not row:
-        db.close(); raise ValueError("Discovery path not found")
-    project_id,parent_id,question,path_type,status,child_id = row
-    if child_id:
-        db.close(); return {"id":path_id,"status":status,"question_id":child_id,"reused":True}
-    child_id = "question_" + sha1(f"discovery-path|{path_id}".encode()).hexdigest()[:16]
-    depth = db.execute("SELECT COALESCE(depth,0)+1 FROM hive_questions WHERE id=?", [parent_id]).fetchone()
-    depth = int(depth[0]) if depth else 1
-    db.execute(
-        "INSERT INTO hive_questions (id,project_id,parent_id,question,depth,kind,priority,status) "
-        "VALUES (?,?,?,?,?,?,.9,'open') ON CONFLICT (id) DO NOTHING",
-        [child_id,project_id,parent_id,question,depth,f"discovery path:{path_type}"],
-    )
-    db.execute("UPDATE hive_discovery_paths SET child_question_id=?,status='queued',activated_at=NOW(),updated_at=NOW() WHERE id=?",
-               [child_id,path_id])
-    db.commit(); db.close()
+def _automatic_allowed(policy):
+    return (policy.get("approval_new_branches") is False and policy.get("autonomy") == "continuous"
+            and policy.get("status") == "running")
+
+
+def activate_path(path_id: str, mission_id: str | None = None, *, automatic=False) -> dict:
+    """A manual activation is explicit approval; neither mode overrides depth or stale evidence."""
+    with connect() as db:
+        ensure_schema(db)
+        row = db.execute("""
+            SELECT d.project_id,d.source_question_id,d.question,d.path_type,d.status,d.child_question_id,
+                   d.research_plan,d.finding_id,d.claim_id,q.depth,p.agent_policy,p.root_question
+            FROM hive_discovery_paths d JOIN hive_projects p ON p.id=d.project_id
+            JOIN hive_questions q ON q.project_id=p.id AND q.id=d.source_question_id
+            JOIN hive_missions m ON m.project_id=p.id AND m.id=d.mission_id
+            WHERE d.id=? AND d.mission_id=COALESCE(?,d.mission_id)
+              AND p.status='active' AND q.status NOT IN ('paused','archived')
+        """, [path_id,mission_id]).fetchone()
+        if not row:
+            raise ValueError("Discovery path or active parent not found in this mission")
+        project_id,parent_id,question,path_type,status,child_id,plan,fid,cid,depth,policy,topic = row
+        if child_id:
+            return {"id":path_id,"status":status,"question_id":child_id,"reused":True}
+        if status != "proposed":
+            raise ValueError("Only proposed paths can be activated")
+        if automatic and not _automatic_allowed(policy or {}):
+            raise ValueError("Branch approval required or continuous research paused")
+        if depth >= int((policy or {}).get("max_depth",5)):
+            raise ValueError("This path exceeds the project's maximum question depth")
+        if (not plan or plan.get("root_question") != topic or
+                (path_type == "cross_branch" and not plan.get("references")) or
+                not references_current(db, project_id, plan, fid, cid, parent_id)):
+            raise ValueError("The evidence changed or needs a current direct review. Recheck the source questions.")
+        child_id = "question_" + sha1(f"discovery-path|{path_id}".encode()).hexdigest()[:16]
+        # PgConnection commits each execute: attach the child and recheck policy
+        # in a single statement, so an interrupted activation cannot orphan work.
+        saved = db.execute("""
+            WITH child AS (
+                INSERT INTO hive_questions (id,project_id,parent_id,question,depth,kind,priority,status)
+                SELECT ?,p.id,q.id,d.question,q.depth+1,?,.9,'open'
+                FROM hive_discovery_paths d JOIN hive_projects p ON p.id=d.project_id
+                JOIN hive_questions q ON q.project_id=p.id AND q.id=d.source_question_id
+                WHERE d.id=? AND p.id=? AND p.status='active' AND p.root_question=?
+                  AND d.status='proposed' AND d.child_question_id IS NULL AND d.question=?
+                  AND q.status NOT IN ('paused','archived')
+                  AND q.depth<COALESCE((p.agent_policy->>'max_depth')::integer,5)
+                  AND (? OR (p.agent_policy->>'approval_new_branches'='false'
+                       AND p.agent_policy->>'autonomy'='continuous' AND p.agent_policy->>'status'='running'))
+                ON CONFLICT(id) DO NOTHING RETURNING id
+            )
+            UPDATE hive_discovery_paths d SET child_question_id=child.id,status='queued',
+                   activated_at=NOW(),updated_at=NOW() FROM child WHERE d.id=? RETURNING child.id
+        """, [child_id,f"discovery path:{path_type}",path_id,project_id,topic,question,not automatic,path_id]).fetchone()
+        if not saved:
+            raise ValueError("Path or policy changed. Refresh discovery paths.")
     return {"id":path_id,"status":"queued","question_id":child_id}
 
 
 def activate_ranked(mission_id: str, limit: int = 3, require_continuous: bool = True) -> dict:
     db = connect(); ensure_schema(db)
-    if require_continuous:
-        policy = db.execute(
-            "SELECT p.agent_policy FROM hive_projects p JOIN hive_missions m ON m.project_id=p.id WHERE m.id=?",
-            [mission_id],
-        ).fetchone()
-        policy = policy[0] if policy and policy[0] else {}
-        if policy.get("autonomy") != "continuous" or policy.get("status") != "running":
-            db.close(); return {"activated":0,"reason":"Continuous policy is paused"}
-    active = db.execute(
-        "SELECT COUNT(*) FROM hive_discovery_paths WHERE mission_id=? AND status IN ('queued','running')",
+    # Kept for call compatibility. Batch activation is never user approval.
+    policy = db.execute(
+        "SELECT p.agent_policy,p.id FROM hive_projects p JOIN hive_missions m ON m.project_id=p.id WHERE m.id=?",
         [mission_id],
+    ).fetchone()
+    policy, project_id = policy or ({}, None)
+    policy = policy or {}
+    if not _automatic_allowed(policy):
+        reason = "Branch approval required" if policy.get("approval_new_branches", True) else "Continuous policy is paused"
+        db.close(); return {"activated":0,"reason":reason}
+    sync_path_states(project_id)
+    active = db.execute(
+        "SELECT COUNT(*) FROM hive_discovery_paths WHERE project_id=? AND status IN ('queued','running')",
+        [project_id],
     ).fetchone()[0]
     available = max(0, min(max(1, limit), MAX_ACTIVE_PATHS) - int(active or 0))
     if not available:
         db.close(); return {"activated":0,"reason":"Active discovery-path limit reached","active":int(active or 0)}
     rows = db.execute(
-        "SELECT id FROM hive_discovery_paths WHERE mission_id=? AND status='proposed' "
-        "AND discovery_score>=.45 ORDER BY discovery_score DESC,created_at LIMIT ?",
-        [mission_id, available],
+        "SELECT p.id FROM hive_discovery_paths p JOIN hive_questions q "
+        "ON q.project_id=p.project_id AND q.id=p.source_question_id WHERE p.mission_id=? "
+        "AND p.status='proposed' AND p.child_question_id IS NULL AND q.depth<? "
+        "AND q.status NOT IN ('paused','archived') AND p.discovery_score>=.45 "
+        "ORDER BY p.discovery_score DESC,p.created_at LIMIT ?",
+        [mission_id, int(policy.get("max_depth",5)), available*3],
     ).fetchall(); db.close()
-    activated = [activate_path(row[0]) for row in rows]
+    activated = []
+    for (path_id,) in rows:
+        try:
+            activated.append(activate_path(path_id, mission_id, automatic=True))
+        except ValueError:
+            continue
+        if len(activated) >= available:
+            break
     return {"activated":len(activated),"paths":activated}
 
 
@@ -297,9 +354,13 @@ def sync_path_states(project_id: str) -> int:
         "UPDATE hive_discovery_paths p SET status=CASE q.status "
         "WHEN 'researching' THEN 'running' WHEN 'covered' THEN 'resolved' "
         "WHEN 'answered' THEN 'resolved' WHEN 'evidence_found' THEN 'evidence_found' "
+        "WHEN 'evidence_boundary' THEN 'evidence_boundary' WHEN 'paused' THEN 'paused' "
+        "WHEN 'archived' THEN 'archived' WHEN 'queued' THEN 'queued' WHEN 'open' THEN 'queued' "
         "WHEN 'blocked' THEN 'blocked' ELSE p.status END,"
-        "completed_at=CASE WHEN q.status IN ('covered','answered') THEN NOW() ELSE p.completed_at END,updated_at=NOW() "
-        "FROM hive_questions q WHERE p.project_id=? AND p.child_question_id=q.id",
+        "completed_at=CASE WHEN q.status IN ('covered','answered','evidence_boundary','archived') "
+        "THEN COALESCE(p.completed_at,NOW()) ELSE NULL END,updated_at=NOW() "
+        "FROM hive_questions q WHERE p.project_id=? AND p.child_question_id=q.id AND p.project_id=q.project_id "
+        "AND p.status NOT IN ('resolved','deferred')",
         [project_id],
     )
     db.commit(); db.close(); return 1
@@ -314,9 +375,9 @@ def get_paths(mission_id: str) -> dict:
         "SELECT p.id,p.finding_id,p.claim_id,p.source_question_id,p.child_question_id,p.path_type,p.question,"
         "p.rationale,p.status,p.uncertainty,p.impact,p.connection_value,p.testability,p.source_availability,"
         "p.cost,p.duplication,p.discovery_score,p.competing_explanations,p.research_plan,p.outcome,"
-        "p.created_at,p.activated_at,p.completed_at,f.summary,COALESCE(f.source_url,c.source_url) "
-        "FROM hive_discovery_paths p LEFT JOIN hive_findings f ON f.id=p.finding_id "
-        "LEFT JOIN hive_claims c ON c.id=p.claim_id WHERE p.project_id=? ORDER BY "
+        "p.created_at,p.activated_at,p.completed_at,f.summary,f.source_url,p.mission_id "
+        "FROM hive_discovery_paths p JOIN hive_findings f ON f.id=p.finding_id AND f.project_id=p.project_id "
+        "JOIN hive_missions m ON m.id=p.mission_id AND m.project_id=p.project_id WHERE p.project_id=? ORDER BY "
         "CASE p.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 WHEN 'proposed' THEN 2 ELSE 3 END,"
         "p.discovery_score DESC", [project_id]
     ).fetchall() if project_id else []
@@ -324,7 +385,7 @@ def get_paths(mission_id: str) -> dict:
     keys = ("id","finding_id","claim_id","source_question_id","child_question_id","path_type","question",
             "rationale","status","uncertainty","impact","connection_value","testability","source_availability",
             "cost","duplication","discovery_score","competing_explanations","research_plan","outcome",
-            "created_at","activated_at","completed_at","finding_summary","source_url")
+            "created_at","activated_at","completed_at","finding_summary","source_url","mission_id")
     paths = [dict(zip(keys,row)) for row in rows]
     counts = {}
     for path in paths: counts[path["status"]] = counts.get(path["status"],0)+1
@@ -332,12 +393,42 @@ def get_paths(mission_id: str) -> dict:
             "metrics":{"total":len(paths),"statuses":counts,"active":sum(counts.get(s,0) for s in ('queued','running'))}}
 
 
-def control_path(path_id: str, action: str) -> dict:
-    if action == "activate": return activate_path(path_id)
+def control_path(path_id: str, action: str, mission_id: str | None = None) -> dict:
+    if action == "activate": return activate_path(path_id, mission_id)
     states = {"defer":"deferred","resume":"proposed","resolve":"resolved"}
     if action not in states: raise ValueError("Unsupported discovery path action")
-    db = connect(); ensure_schema(db)
-    db.execute("UPDATE hive_discovery_paths SET status=?,updated_at=NOW(),completed_at=CASE WHEN ?='resolved' THEN NOW() ELSE completed_at END WHERE id=?",
-               [states[action],states[action],path_id])
-    db.commit(); db.close()
-    return {"id":path_id,"status":states[action]}
+    with connect() as db:
+        ensure_schema(db)
+        row = db.execute("""SELECT d.project_id,d.child_question_id,d.status,d.research_plan,
+                            d.finding_id,d.claim_id,d.source_question_id,p.root_question
+                            FROM hive_discovery_paths d JOIN hive_missions m
+                            ON m.id=d.mission_id AND m.project_id=d.project_id
+                            JOIN hive_projects p ON p.id=d.project_id
+                            WHERE d.id=? AND d.mission_id=COALESCE(?,d.mission_id)""",
+                         [path_id,mission_id]).fetchone()
+        if not row:
+            raise ValueError("Discovery path not found in this mission")
+        pid,child,old,plan,fid,cid,parent,root = row
+        state=states[action]
+        if action=="resume":
+            if old not in ("deferred","paused"):
+                raise ValueError("This path is not paused")
+            if child:
+                if not plan or plan.get("root_question")!=root or not references_current(db,pid,plan,fid,cid,parent):
+                    raise ValueError("Restore the source questions and recheck their evidence first.")
+                state="queued"
+        # Deferring or ending a path stops future dispatches. It must not
+        # promote the underlying question to evidence-covered.
+        with db.cursor() as cur:
+            cur.execute("""UPDATE hive_discovery_paths SET status=%s,updated_at=NOW(),
+                        completed_at=CASE WHEN %s='resolved' THEN NOW() ELSE NULL END
+                        WHERE id=%s AND status=%s AND child_question_id IS NOT DISTINCT FROM %s RETURNING id""",
+                        [state,state,path_id,old,child])
+            if not cur.fetchone():
+                raise ValueError("The path changed. Refresh before trying again.")
+            if child:
+                cur.execute("""UPDATE hive_questions SET status=%s,updated_at=NOW() WHERE id=%s
+                            AND project_id=%s AND status IN ('paused','open','queued','researching','blocked')""",
+                            ["open" if action=="resume" else "paused",child,pid])
+        db.commit()
+    return {"id":path_id,"status":state}

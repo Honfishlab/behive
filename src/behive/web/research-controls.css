@@ -1,0 +1,10 @@
+.policy small, #policyUsage { display:block; margin:10px 0; line-height:1.45; color:#435f51; font-size:12px; }
+#policyUsage:not(:empty) { padding:8px; background:#f1f5eb; border-left:3px solid #709b55; }
+.continuous-indicator.blocked { color:#ffde9b; border-color:#b58022; }
+#rootEvidence:not([hidden]) { display:block; width:fit-content; margin-top:12px; color:#16523e; font-weight:600; }
+.study-overview { padding:1.3rem; background:#fff; border:1px solid #d4e1da; border-radius:8px; line-height:1.6; overflow-wrap:anywhere; }
+.study-overview h3,.study-overview h4 { margin:1em 0 .45em; color:#1e503f; }
+.study-overview h3 { font:1.55rem Georgia,serif; margin-top:0; }
+.study-overview li,.path-origin li { margin:0 0 .9em; }
+.study-overview p { margin:.4rem 0; }
+.path-origin ol { padding-left:1.25rem; overflow-wrap:anywhere; }

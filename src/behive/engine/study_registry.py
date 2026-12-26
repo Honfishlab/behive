@@ -178,6 +178,19 @@ def select_documents(db, mission_id, limit=30, persist=True):
               [scope,key,d["title"],json.dumps(sorted(g["aliases"])),d["url"],d["level"],json.dumps(d["provenance"]),hash_text(d["text"])])
             if d["mission"]!=mission_id:
                 # Copy the exact matched study content into the active mission for citation audit.
+                # Keep source verification attached to that specific URL. A
+                # different alias in this mission is not proof of provenance.
+                db.execute("""INSERT INTO hive_sources(mission_id,url,domain,title,snippet,source_type,
+                            harvest_method,score_total,score_relevance,score_authority,status,evidence_tier,
+                            verification_status,persistent_id,provenance,is_open_access,is_primary)
+                          SELECT ?,s.url,s.domain,s.title,s.snippet,s.source_type,s.harvest_method,s.score_total,
+                            s.score_relevance,s.score_authority,'done',s.evidence_tier,s.verification_status,
+                            s.persistent_id,s.provenance,s.is_open_access,s.is_primary
+                          FROM hive_sources s JOIN hive_missions m ON m.id=s.mission_id
+                          WHERE s.mission_id=? AND m.project_id=? AND s.url=? AND NOT EXISTS
+                            (SELECT 1 FROM hive_sources present WHERE present.mission_id=? AND present.url=s.url)
+                          ORDER BY s.id DESC LIMIT 1 ON CONFLICT DO NOTHING""",
+                           [mission_id,d["mission"],scope,d["url"],mission_id])
                 existing=db.execute("SELECT id FROM hive_content WHERE mission_id=? AND url=? ORDER BY word_count DESC,id LIMIT 1",[mission_id,d["url"]]).fetchone()
                 if not existing:
                     db.execute("""INSERT INTO hive_content(mission_id,url,domain,title,raw_text,word_count,harvest_method,language,

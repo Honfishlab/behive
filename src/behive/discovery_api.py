@@ -14,6 +14,29 @@ from behive.discovery import QuestionSignal, connection_strength, rank_frontier,
 
 router = APIRouter(prefix="/projects", tags=["living research"])
 
+class PairCheck(BaseModel):
+    fingerprint: str = Field(pattern="^[a-f0-9]{64}$")
+    confirmed: bool
+    note: str = Field(min_length=10, max_length=1500)
+
+
+@router.get("/{project_id}/questions/{question_id}/comparisons")
+def comparison_candidates(project_id: str, question_id: str):
+    return _comparisons(project_id, question_id, None)
+
+
+@router.post("/{project_id}/questions/{question_id}/comparisons")
+def compare_question_studies(project_id: str, question_id: str, payload: PairCheck):
+    return _comparisons(project_id, question_id, payload)
+
+
+def _comparisons(project_id, question_id, payload):
+    from behive.engine.corroboration import question_comparisons
+    try:
+        return question_comparisons(project_id, question_id, payload)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+
 
 @router.get("/{project_id}/questions/{question_id}/evidence")
 def question_evidence(project_id: str, question_id: str):
@@ -37,6 +60,10 @@ def question_evidence(project_id: str, question_id: str):
         cur.execute("SELECT id,status,quality_metrics FROM hive_missions WHERE project_id=%s AND question_id=%s ORDER BY created_at DESC", (project_id,question_id))
         runs = cur.fetchall()
         body = [f'<a href="/app">Research workspace</a><h1>{e(q[0])}</h1><p>Branch status: {e(q[1])} · {len(runs)} linked attempts</p>']
+        body.append('<p>Finishing a search does not settle a question. Coverage measures available evidence, not the probability that a conclusion is true.</p>')
+        if any((m or {}).get("quality_review_version") == "study-evidence-v1" for _,_,m in runs):
+            body.append('<section id="pairChecks" aria-live="polite">Checking study comparisons…</section>'
+                        '<script src="/app/assets/comparisons.js?v=1" defer></script>')
         if not runs:
             body.append("No linked attempt yet. Use Research now on this question to prioritize it.")
         for mid,status,metrics in runs:
@@ -46,9 +73,54 @@ def question_evidence(project_id: str, question_id: str):
             cur.execute("SELECT title,url FROM hive_content WHERE mission_id=%s ORDER BY title", (mid,))
             docs=cur.fetchall()
             body.append(f'<details><summary>{len(docs)} collected documents</summary><ul>'+''.join('<li>'+source(u,t or u)+'</li>' for t,u in docs)+'</ul></details>')
-            cur.execute("SELECT claim,evidence,source_url FROM hive_claims WHERE mission_id=%s AND NOT COALESCE(is_garbage,false)", (mid,))
+            reviewed = (metrics or {}).get("quality_review_version") == "study-evidence-v1"
+            if reviewed:
+                cur.execute("""SELECT c.claim,COALESCE(a.supporting_quote,c.evidence,''),c.source_url,
+                               c.quality_details->'quality_review',c.is_garbage,c.id,b.raw_text,
+                               CASE WHEN c.integrity_status='supported' THEN a.status END,
+                               h.decision,h.review_hash
+                               FROM hive_claims c LEFT JOIN hive_citation_audits a
+                                 ON a.claim_id=c.id AND a.mission_id=c.mission_id
+                               LEFT JOIN hive_claim_reviews h ON h.claim_id=c.id AND h.mission_id=c.mission_id
+                               LEFT JOIN LATERAL (SELECT raw_text FROM hive_content
+                                 WHERE mission_id=c.mission_id AND url=c.source_url
+                                 ORDER BY length(raw_text) DESC NULLS LAST LIMIT 1) b ON TRUE
+                               WHERE c.mission_id=%s ORDER BY c.id""", (mid,))
+            else:
+                cur.execute("""SELECT claim,evidence,source_url,quality_details->'quality_review',is_garbage,id,
+                               NULL,NULL,NULL,NULL FROM hive_claims WHERE mission_id=%s ORDER BY id""", (mid,))
             claims=cur.fetchall()
-            body.append(f'<h3>{len(claims)} findings</h3>'+''.join(f'<p>{e(c)}</p><blockquote>{e(v)} {source(u,"Source")}</blockquote>' for c,v,u in claims))
+            findings, withheld = [], []
+            for claim, quote, url, review, hidden, cid, text, audit, decision, saved_hash in claims:
+                review = review or {}
+                check = review.get("scope_check") or {}
+                detail = f'<h4>C{cid} · {e(claim)}</h4><blockquote>{e(quote)} {source(url,"Open source")}</blockquote>'
+                if reviewed:
+                    from behive.engine.research_quality import reviewed_direct_is_current
+                    current = reviewed_direct_is_current(review,q[0],claim,url,quote,text or "",audit)
+                    if not current and review.get("verdict")=="direct":
+                        detail += '<p>Source or question changed, or scope check missing. Recheck before use.</p>'
+                    hidden = hidden or not current
+                    if decision=="approved" and saved_hash!=review.get("review_hash"):
+                        decision="pending"
+                    detail += f'<p>Reviewer: {e(decision or "pending")}</p>'
+                    if current and (not hidden or decision=="rejected"):
+                        detail += f'<div data-observation="{e(cid)}" data-attempt="{e(mid)}">'
+                        if not hidden:
+                            detail += '<button data-decision="approved">Approve observation</button> <button data-decision="rejected">Reject</button> '
+                        if decision and decision!="pending":
+                            detail += '<button data-decision="pending">Return to pending</button>'
+                        detail += '<output></output></div>'
+                if review:
+                    detail += f'<p>{e(review.get("grade"))} · {e(review.get("reason"))}</p>'
+                    detail += f'<p>Blind source check: {e(check.get("status") or "not recorded")} — {e(check.get("reason"))}</p>'
+                    fields = {**(review.get("fields") or {}), **(check.get("fields") or {})}
+                    detail += '<dl>'+''.join(f'<dt>{e(key.replace("_"," ").title())}</dt><dd>{e(value)}</dd>' for key,value in fields.items() if value)+'</dl>'
+                (withheld if hidden or review.get("verdict","direct")!="direct" else findings).append(detail)
+            label="finding" if len(findings)==1 else "findings"
+            body.append(f'<h3>{len(findings)} {label}</h3>'+''.join(findings))
+            if withheld:
+                body.append(f'<details><summary>{len(withheld)} withheld or background records</summary>'+''.join(withheld)+'</details>')
             cur.execute("SELECT passage,source_url FROM hive_evidence_passages WHERE mission_id=%s AND claim_id IS NULL", (mid,))
             excerpts=cur.fetchall()
             body.append(f'<details><summary>{len(excerpts)} unreviewed excerpts — not findings</summary>'+''.join(f'<blockquote>{e(p)} {source(u,"Source")}</blockquote>' for p,u in excerpts)+'</details>')
@@ -344,9 +416,11 @@ def create_project(payload: ProjectCreate):
 def list_projects():
     with _db() as conn, conn.cursor() as cur:
         cur.execute(
-            "SELECT p.id,p.title,p.root_question,p.status,p.updated_at,COUNT(DISTINCT q.id),COUNT(DISTINCT f.id) "
-            "FROM hive_projects p LEFT JOIN hive_questions q ON q.project_id=p.id "
-            "LEFT JOIN hive_findings f ON f.project_id=p.id AND f.status NOT IN ('contradicted','superseded') GROUP BY p.id ORDER BY p.updated_at DESC"
+            "SELECT p.id,p.title,p.root_question,p.status,p.updated_at,COUNT(DISTINCT q.id),"
+            "COUNT(DISTINCT f.id) FILTER (WHERE NOT COALESCE(c.is_garbage,FALSE)) "
+            "FROM hive_projects p LEFT JOIN hive_questions q ON q.project_id=p.id AND q.status<>'archived' "
+            "LEFT JOIN hive_findings f ON f.project_id=p.id AND f.question_id=q.id AND f.status NOT IN ('contradicted','superseded') "
+            "LEFT JOIN hive_claims c ON c.id=f.claim_id GROUP BY p.id ORDER BY p.updated_at DESC"
         )
         rows = cur.fetchall()
     return {"projects": [{"id": r[0], "title": r[1], "root_question": r[2], "status": r[3],
@@ -391,11 +465,13 @@ def project_workspace(project_id: str):
         cur.execute(
             "SELECT DISTINCT COALESCE(f.source_url,c.source_url),c.claim,f.confidence,f.created_at "
             "FROM hive_findings f LEFT JOIN hive_claims c ON c.id=f.claim_id "
-            "WHERE f.project_id=%s AND f.status NOT IN ('contradicted','superseded') "
+            "WHERE f.project_id=%s AND NOT COALESCE(c.is_garbage,FALSE) AND f.status NOT IN ('contradicted','superseded') "
             "AND COALESCE(f.source_url,c.source_url) IS NOT NULL ORDER BY f.created_at DESC",
             (project_id,),
         )
         sources = cur.fetchall()
+        shown = {n.get("source_url") for n in graph["nodes"] if n["type"]=="finding"}
+        sources = [r for r in sources if r[0] in shown]
     return {**graph, "policy": policy[0] or {}, "cadence_minutes": policy[1], "updated_at": policy[2],
             "library": [{"url": r[0], "claim": r[1], "confidence": r[2], "added_at": r[3]} for r in sources],
             "approvals": [n for n in graph["nodes"] if n.get("type") == "finding" and n.get("status") == "unreviewed"]}
@@ -468,7 +544,7 @@ def update_question(project_id: str, question_id: str, payload: QuestionUpdate):
 @router.get("/{project_id}/map")
 def project_map(project_id: str):
     with _db() as conn, conn.cursor() as cur:
-        cur.execute("SELECT id,title,root_question,status FROM hive_projects WHERE id=%s", (project_id,))
+        cur.execute("SELECT id,title,root_question,status,agent_policy FROM hive_projects WHERE id=%s", (project_id,))
         project = cur.fetchone()
         if not project:
             raise HTTPException(404, "Research project not found")
@@ -480,12 +556,21 @@ def project_map(project_id: str):
         )
         questions = cur.fetchall()
         cur.execute(
-            "SELECT f.id,f.question_id,f.claim_id,f.summary,f.confidence,f.novelty,f.status,c.source_url "
+            "SELECT f.id,f.question_id,f.claim_id,f.summary,f.confidence,f.novelty,f.status,COALESCE(c.source_url,f.source_url) "
             "FROM hive_findings f LEFT JOIN hive_claims c ON c.id=f.claim_id "
-            "WHERE f.project_id=%s AND f.status NOT IN ('contradicted','superseded') ORDER BY f.created_at DESC",
+            "JOIN hive_questions q ON q.id=f.question_id AND q.project_id=f.project_id AND q.status<>'archived' "
+            "WHERE f.project_id=%s AND NOT COALESCE(c.is_garbage,FALSE) AND f.status NOT IN ('contradicted','superseded') ORDER BY f.created_at DESC",
             (project_id,),
         )
         findings = cur.fetchall()
+        cur.execute("""SELECT id FROM hive_missions WHERE project_id=%s
+                       AND quality_metrics->>'consolidated'='true' ORDER BY created_at DESC LIMIT 1""",
+                    (project_id,))
+        published = cur.fetchone()
+        if published:
+            from behive.engine.corroboration import consolidated_claims
+            visible = {r[7] for r in consolidated_claims(cur,published[0]) or []}
+            findings = [r for r in findings if r[2] is None or r[2] in visible]
     nodes = [
         {"id": q[0], "type": "question", "parent_id": q[1], "label": q[2], "depth": q[3],
          "kind": q[4], "priority": q[5], "confidence": q[6], "status": q[7], "mission_id": q[8],
@@ -503,7 +588,7 @@ def project_map(project_id: str):
         {"source": f[1], "target": f[0], "type": "supported_by"} for f in findings
     ]
     return {"project": {"id": project[0], "title": project[1], "root_question": project[2], "status": project[3]},
-            "nodes": nodes, "edges": edges}
+            "policy": project[4] or {}, "nodes": nodes, "edges": edges}
 
 
 @router.post("/{project_id}/questions/{question_id}/control")
@@ -517,12 +602,12 @@ def control_question(project_id: str, question_id: str, payload: QuestionControl
                   "mark_covered":"covered"}[payload.action]
         cur.execute("UPDATE hive_questions SET status=%s,priority=COALESCE(%s,CASE WHEN %s='research_now' THEN 1 ELSE priority END),"
                     "updated_at=NOW() WHERE id=%s", (status,payload.priority,payload.action,question_id))
-        cur.execute("SELECT id FROM hive_missions WHERE project_id=%s AND question_id IN "
+        cur.execute("SELECT id FROM hive_missions WHERE project_id=%s AND config->>'parent_mission' IS NULL AND question_id IN "
                     "(SELECT id FROM hive_questions WHERE project_id=%s AND parent_id IS NULL) "
                     "ORDER BY created_at DESC LIMIT 1", (project_id,project_id))
         controller = cur.fetchone()
         if controller and payload.action in ("research_now","resume","reopen"):
-            cur.execute("UPDATE hive_research_branches SET status='watching',no_progress_cycles=0,duplicate_streak=0,"
+            cur.execute("UPDATE hive_research_branches SET status='watching',no_progress_cycles=0,duplicate_streak=0,retry_count=0,"
                         "next_review_at=NULL,updated_at=NOW() WHERE mission_id=%s AND subject_type='question' AND subject_id=%s",
                         (controller[0],question_id))
     return {"id":question_id,"action":payload.action,"status":status}

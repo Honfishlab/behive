@@ -136,6 +136,7 @@ _continuous_discovery_task: asyncio.Task | None = None
 
 async def _continuous_discovery_loop():
     """Advance continuous projects on their configured cadence without user prompts."""
+    offset = 0
     await asyncio.sleep(15)
     while True:
         try:
@@ -157,6 +158,8 @@ async def _continuous_discovery_loop():
                 SELECT DISTINCT ON (p.id) m.id,p.cadence_minutes
                 FROM hive_projects p JOIN hive_missions m ON m.project_id=p.id
                 JOIN hive_questions rootq ON rootq.id=m.question_id AND rootq.parent_id IS NULL
+                  AND rootq.project_id=p.id AND rootq.status NOT IN ('paused','archived')
+                  AND m.config->>'parent_mission' IS NULL
                 WHERE COALESCE(p.agent_policy->>'autonomy','assisted')='continuous'
                   AND COALESCE(p.agent_policy->>'status','paused')='running'
                   AND m.status IN ('done','insufficient')
@@ -175,14 +178,25 @@ async def _continuous_discovery_loop():
                        < NOW()-(GREATEST(15,p.cadence_minutes)||' minutes')::interval
                   )
                 ORDER BY p.id,m.created_at DESC
-                LIMIT 2
             """)
             due = cur.fetchall(); conn.close()
-            for mission_id, _cadence in due:
+            from behive.engine.dispatch_policy import policy_state
+            from behive.engine.db import connect
+            def eligible(mid):
+                with connect() as db:
+                    return policy_state(db,mid)["allowed"]
+            dispatched = 0
+            # Rotate the start even if an idle project is always eligible.
+            start = offset % max(1, len(due))
+            offset = start + 1
+            for mission_id, _cadence in due[start:] + due[:start]:
                 task = _frontier_tasks.get(mission_id)
-                if not task or task.done():
+                if (not task or task.done()) and await asyncio.to_thread(eligible, mission_id):
                     _frontier_tasks[mission_id] = asyncio.create_task(
                         _run_controller_background(mission_id, "continuous_cadence"))
+                    dispatched += 1
+                    if dispatched == 2:
+                        break
         except Exception as exc:
             print(f"Continuous discovery scheduler warning: {exc}")
         await asyncio.sleep(300)
@@ -205,6 +219,14 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(ensure_controller_schema)
         from behive.engine.discovery_paths import ensure_schema as ensure_discovery_path_schema
         await asyncio.to_thread(ensure_discovery_path_schema)
+        from behive.engine.review_queue import ensure_schema as ensure_review_schema
+        await asyncio.to_thread(ensure_review_schema)
+        from behive.engine.citation_auditor import ensure_schema as ensure_audits
+        from behive.engine.study_registry import ensure_schema as ensure_studies
+        from behive.engine.db import connect
+        await asyncio.to_thread(ensure_audits)
+        with connect() as db:
+            ensure_studies(db)
         print("PostgreSQL connected")
     except RuntimeError as e:
         print(f"Database not available: {e}")
@@ -777,6 +799,8 @@ async def get_research(mission_id: str):
             {"text": r[0], "confidence": r[1], "quality_score": r[2], "source_url": r[3], "type": r[4]}
             for r in cur.fetchall()
         ]
+        from behive.engine.corroboration import consolidated_claims
+        project_rows = consolidated_claims(cur, mission_id)
         conn.close()
         avg_q = sum(c["quality_score"] or 0 for c in claims) / max(1, len(claims))
         return {
@@ -787,6 +811,9 @@ async def get_research(mission_id: str):
             "phase": phase,
             "report": report or "",
             "claims": claims,
+            "project_claims": None if project_rows is None else [
+                {"text":r[0],"source_url":r[2],"confidence":r[3],"quality_score":r[4],
+                 "type":r[5],"mission_id":r[6],"claim_id":r[7]} for r in project_rows],
             "metrics": {"total_claims": len(claims), "avg_quality": round(avg_q, 4)},
         }
     except HTTPException:
@@ -844,6 +871,10 @@ async def get_research_evidence(mission_id: str):
             conn.close()
             raise HTTPException(404, f"Mission {mission_id} not found")
         mission_topic = mission_row[0] or ""
+        from behive.engine.corroboration import consolidated_claims
+        project_rows = consolidated_claims(cur, mission_id) or []
+        attached_ids = [r[7] for r in project_rows]
+        attached_urls = {r[2] for r in project_rows}
         cur.execute("""
             SELECT c.title, c.url, c.domain, c.word_count, c.harvest_method,
                    c.quality_score, c.author, c.published_date, c.harvested_at,
@@ -855,12 +886,12 @@ async def get_research_evidence(mission_id: str):
             LEFT JOIN hive_claims cl ON cl.mission_id=c.mission_id AND cl.source_url=c.url
               AND (cl.is_garbage=false OR cl.is_garbage IS NULL)
             LEFT JOIN hive_sources s ON s.mission_id=c.mission_id AND s.url=c.url
-            WHERE c.mission_id=%s
+            WHERE (c.mission_id=%s OR cl.id=ANY(%s))
             GROUP BY c.id, c.title, c.url, c.domain, c.word_count, c.harvest_method,
                      c.quality_score, c.author, c.published_date, c.harvested_at
             ORDER BY COUNT(cl.id) DESC, c.quality_score DESC, c.harvested_at DESC
             LIMIT 500
-        """, (mission_id,))
+        """, (mission_id,attached_ids))
         all_documents = [{"title": r[0] or r[2] or r[1], "url": r[1], "domain": r[2] or "",
                     "word_count": r[3] or 0, "harvest_method": r[4] or "unknown",
                     "quality_score": float(r[5] or 0), "author": r[6] or "",
@@ -876,18 +907,25 @@ async def get_research_evidence(mission_id: str):
         # independently pass the mission-topic gate before it reaches the library.
         assessed = [(item, assess_relevance(mission_topic, item["title"], item["abstract"]))
                     for item in all_documents]
-        relevant = [(item, result) for item, result in assessed if result["accepted"]]
+        # A child may use terminology absent from the root. Only the current,
+        # scoped, citation-backed project evidence above can bypass this gate.
+        relevant = [(item, result) for item, result in assessed
+                    if result["accepted"] or item["url"] in attached_urls]
         # Keep the visible library investigation-focused. Broad background can
         # aid discovery, but it is not promoted until its title names the entity,
         # it addresses the mission's disease context, or it supports a finding.
         library = []
+        seen_urls = set()
         for item, result in relevant:
+            if item["url"] in seen_urls:
+                continue
             mission_specific = bool({"als", "neurodegeneration"}.intersection(result["context_hits"]))
             if item["claim_count"] > 0 or result["title_entity_hits"] or mission_specific:
                 item["relevance"] = result
                 library.append(item)
+                seen_urls.add(item["url"])
         quarantined = len(all_documents) - len(relevant)
-        background = len(relevant) - len(library)
+        background = len({x["url"] for x,_ in relevant}) - len(library)
         bibliography = [{"number": i + 1, "title": item["title"], "url": item["url"],
                          "domain": item["domain"], "author": item["author"],
                          "published_date": item["published_date"], "accessed_at": item["harvested_at"],
@@ -980,7 +1018,7 @@ async def review_claim(mission_id: str, claim_id: int, body: ClaimReviewAction):
         from behive.engine.review_queue import decide
         return await asyncio.to_thread(decide, mission_id, claim_id, body.decision, body.note)
     except ValueError as exc:
-        raise HTTPException(404, str(exc))
+        raise HTTPException(404 if str(exc)=="Finding not found" else 409, str(exc))
 
 
 _citation_audit_tasks: dict[str, asyncio.Task] = {}
@@ -990,7 +1028,9 @@ _citation_audit_results: dict[str, dict] = {}
 async def _run_citation_audit(mission_id: str):
     try:
         from behive.engine.citation_auditor import audit_mission
+        from behive.engine.corroboration import refresh_coverage
         _citation_audit_results[mission_id] = await asyncio.to_thread(audit_mission, mission_id, 100)
+        await asyncio.to_thread(refresh_coverage, mission_id)
     except Exception as exc:
         _citation_audit_results[mission_id] = {'mission_id':mission_id,'status':'error','error':str(exc)}
     finally:
@@ -1017,7 +1057,10 @@ async def citation_audit_status(mission_id: str):
 async def audit_single_citation(mission_id: str, claim_id: int):
     try:
         from behive.engine.citation_auditor import audit_claim
-        return await asyncio.to_thread(audit_claim, mission_id, claim_id)
+        from behive.engine.corroboration import refresh_coverage
+        result = await asyncio.to_thread(audit_claim, mission_id, claim_id)
+        await asyncio.to_thread(refresh_coverage, mission_id)
+        return result
     except ValueError as exc:
         raise HTTPException(404,str(exc))
 
@@ -1077,12 +1120,12 @@ async def _run_frontier_background(mission_id: str, trigger: str):
         _frontier_tasks.pop(mission_id, None)
 
 
-async def _run_controller_background(mission_id: str, trigger: str):
+async def _run_controller_background(mission_id: str, trigger: str, question_ids: list[str] | None = None):
     """Run one ranked continuous-research action and publish its outcome."""
     try:
         from behive.engine.controller import run_next_action
         _emit_event(mission_id, "controller", {"state": "ranking", "message": "Ranking branch actions by information gain"})
-        result = await asyncio.to_thread(run_next_action, mission_id, trigger)
+        result = await asyncio.to_thread(run_next_action, mission_id, trigger, question_ids)
         _emit_event(mission_id, "controller", {"state": result.get("status", "complete"), **result})
     except Exception as exc:
         _emit_event(mission_id, "controller", {"state": "retrying", "message": str(exc), "recoverable": True})
@@ -1157,29 +1200,38 @@ async def discovery_path_control(mission_id: str, path_id: str, body: DiscoveryP
     """Activate, defer, resume, or resolve a discovery path."""
     try:
         from behive.engine.discovery_paths import control_path
-        result = await asyncio.to_thread(control_path, path_id, body.action)
+        result = await asyncio.to_thread(control_path, path_id, body.action, mission_id=mission_id)
         if body.action in ("activate", "resume"):
             from behive.engine.controller import reconcile
             result["queue"] = await asyncio.to_thread(reconcile, mission_id, "path_control")
         return result
     except ValueError as exc:
-        raise HTTPException(404, str(exc))
+        raise HTTPException(409, str(exc))
     except Exception as exc:
         raise HTTPException(500, str(exc))
 
 
 @app.post("/research/{mission_id}/controller/cycles")
-async def run_continuous_controller(mission_id: str):
+async def run_continuous_controller(mission_id: str, question_id: str | None = None):
     """Run the highest-value available branch action now."""
     task = _frontier_tasks.get(mission_id)
     if task and not task.done():
         raise HTTPException(409, "A discovery or controller cycle is already active")
     conn = get_db(); cur = conn.cursor()
-    cur.execute("SELECT 1 FROM hive_missions WHERE id=%s", (mission_id,))
+    cur.execute("""SELECT 1 FROM hive_missions m WHERE m.id=%s AND
+          (%s IS NULL OR EXISTS (SELECT 1 FROM hive_questions q WHERE q.project_id=m.project_id
+            AND q.id=%s AND q.status NOT IN ('paused','archived')))""", (mission_id,question_id,question_id))
     exists = cur.fetchone(); conn.close()
     if not exists:
-        raise HTTPException(404, f"Mission {mission_id} not found")
-    _frontier_tasks[mission_id] = asyncio.create_task(_run_controller_background(mission_id, "user_controller_cycle"))
+        raise HTTPException(404, "Research mission or active question not found")
+    from behive.engine.db import connect
+    from behive.engine.dispatch_policy import policy_state
+    with connect() as db:
+        policy = policy_state(db, mission_id, "user_controller_cycle")
+    if not policy["allowed"]:
+        raise HTTPException(409, policy["message"])
+    _frontier_tasks[mission_id] = asyncio.create_task(_run_controller_background(
+        mission_id, "user_controller_cycle", [question_id] if question_id else None))
     return {"mission_id": mission_id, "status": "queued", "mode": "continuous_controller"}
 
 
@@ -1385,11 +1437,15 @@ async def get_research_analysis(mission_id: str):
         conn.commit()
         cur.execute("SELECT analysis,depth_status,source_count,cited_source_count,claim_count,updated_at FROM hive_analysis WHERE mission_id=%s", (mission_id,))
         row = cur.fetchone()
+        from behive.engine.corroboration import checked_analysis
+        if row:
+            analysis = checked_analysis(cur,mission_id,row[0] or {})
         conn.close()
         if not row:
             raise HTTPException(404, "Deep analysis has not been generated for this mission")
-        return {"mission_id": mission_id, "analysis": row[0], "depth_status": row[1],
-                "source_count": row[2], "cited_source_count": row[3], "claim_count": row[4],
+        return {"mission_id": mission_id, "analysis": analysis, "depth_status": analysis.get("depth_status",row[1]),
+                "source_count": row[2], "cited_source_count": None if analysis.get("review_notice") else row[3],
+                "claim_count": analysis.get("evidence_metrics",{}).get("direct_observations",row[4]),
                 "updated_at": row[5].isoformat() if row[5] else ""}
     except HTTPException:
         raise
