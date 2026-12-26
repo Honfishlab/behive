@@ -146,3 +146,42 @@ def test_species_specific_observation_can_reach_reviewer_without_generic_microbi
     from behive.engine.claim_extractor import _ranked_passages
     original="Acetaminophen treatment was associated with a measured difference in growth of an isolated bacterial species."
     assert _ranked_passages("Tylenol and effect on microbiome","Impact of acetaminophen on probiotic bacteria",original)==[original]
+
+
+def test_broad_question_does_not_silently_infer_human_only_scope():
+    from behive.engine.research_quality import question_scope
+    assert "not restricted to humans" in question_scope("Tylenol and effect on microbiome")
+    assert "Human-only" in question_scope("What human adult effect does acetaminophen have on gut microbiota?")
+    assert "preclinical model" in question_scope("How does acetaminophen affect gut microbiota in mice?")
+
+
+def test_effect_requires_comparator_and_ranked_passages_prioritize_control_contrast():
+    from behive.engine.claim_extractor import _ranked_passages
+    body="Lactic acid production reached saturation. However, when comparing control and treatment, production was reduced in each culture (p < 0.05)."
+    passages=_ranked_passages("Tylenol and effect on microbiome","Acetaminophen and probiotic bacteria",body)
+    assert passages and "comparing control and treatment" in passages[0]
+    text,review=fixture()
+    review["fields"]["comparator"]=None
+    result=validate_review(1,"Mice received drug A",text,text,"Study","What effect in mice?","full_text",review)
+    assert result["verdict"]=="background" and "comparator" in result["reason"]
+
+
+def test_equivalent_time_unit_spelling_and_signed_mapping():
+    from behive.engine.research_quality import respectively_alignment
+    assert numeric_supported("2.5 hours", "2.5 h")
+    assert not numeric_supported("2.5 days","2.5 h")
+    assert numeric_supported("-55.4%","− 55.4%")
+    q="Maximum growth rate was reduced in all treated cultures: L. lactis, C. butyricum, and co-culture, with relative impacts of − 55.4%, − 17.2%, and − 5.6%, respectively."
+    assert not respectively_alignment("-55.4% for C. butyricum, -17.2% for L. lactis, and -5.6% for the co-culture",q)
+    assert respectively_alignment("-55.4% for L. lactis, -17.2% for C. butyricum, and -5.6% for co-culture",q)
+
+
+def test_recover_verbatim_strain_and_comparator_from_actual_source_context():
+    body="Clostridium butyricum is discussed early. Lactococcus lactis is discussed early. Methods: Lactococcus lactis (ATCC 123) and C. butyricum (ATCC 456) received acetaminophen treatment. Results: when comparing control and treatment at 2.5 h, lactic acid production was reduced."
+    quote="when comparing control and treatment at 2.5 h, lactic acid production was reduced."
+    claim="In Lactococcus lactis and Clostridium butyricum cultures, acetaminophen treatment reduced lactic acid production at 2.5 hours."
+    review={"claim_id":1,"verdict":"direct","design":"in_vitro","relation":"exposure_to_outcome","fields":{"population":None,"comparator":None,
+        "intervention":"acetaminophen treatment","measured_outcome":"lactic acid production"}}
+    r=validate_review(1,claim,quote,body,"Study","Effect on microbiome","full_text",review)
+    assert r["verdict"]=="direct" and "control and treatment"==r["fields"]["comparator"]
+    assert len(r["population_evidence"])==2

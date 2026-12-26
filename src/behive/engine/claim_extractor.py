@@ -57,21 +57,29 @@ def _verbatim_span(candidate: str,text: str) -> str:
 def _ranked_passages(topic: str,title: str,body: str,limit: int=8) -> list[str]:
     """Retrieve exact empirical passages across the full document, not only its beginning."""
     candidates=[]
-    for m in re.finditer(r"(?:[^.!?\n]|[.!?](?!\s|$))+(?:[.!?](?=\s|$)|$)",body):
+    sentences=list(re.finditer(r"(?:[^.!?\n]|[.!?](?!\s|$))+(?:[.!?](?=\s|$)|$)",body))
+    results_sections=[m.start() for m in re.finditer(r"\b(?:results and discussion|results)\b",body,re.I) if m.start()>2000]
+    result_start=results_sections[0] if results_sections else None
+    reference_start=next((m.start() for m in re.finditer(r"\bReferences\b",body) if m.start()>len(body)*.55),len(body))
+    for i,m in enumerate(sentences):
         quote=m[0].strip()
         if not 45<=len(quote)<=700 or not _EMPIRICAL_CUES.search(quote) or quote.count(";")>4:continue
-        if re.search(r"\b(copyright|all rights reserved|references|doi:|www\.)\b",quote,re.I):continue
+        if m.start()>=reference_start or re.search(r"\b(copyright|all rights reserved|references|doi:|www\.)\b",quote,re.I):continue
         relevance=assess_relevance(topic,title,quote)
-        # This is a source already admitted as relevant. A measured outcome
-        # may use a bacterial species name rather than repeat "microbiome".
-        # Keep it as a candidate, not a direct answer; the reviewer decides.
         if not relevance["accepted"] and not relevance["entity_hits"]:continue
-        outcome_cues=bool(re.search(r"\b(diversity|abundance|composition|microbi|metabol|colony|growth|significant|compared|control)",quote,re.I))
+        outcome_cues=bool(re.search(r"\b(diversity|abundance|composition|microbi|metabol|colony|growth|significant|compared|control|production|biomass|carrying capacity|lag phase|bacterial|taxon|community)",quote,re.I))
+        contrast=bool(re.search(r"\b(?:control[s]? and treatment|treatment and control[s]?|compared (?:with|to) (?:the )?(?:control|untreated|vehicle)|treated (?:and|versus|vs) control|comparing control and treatment|relative to control|than (?:the )?control|p\s*[<=>])",quote,re.I))
         factual=bool(re.search(r"\b(we found|we observed|showed|was associated|increased|decreased|reduced|significant|compared|between)\b",quote,re.I))
-        # Prefer measured result statements and complete concepts; title-only hits remain candidates.
         selfmatch=assess_relevance(topic,quote,"")["accepted"]
-        rank=2*int(selfmatch)+int(outcome_cues)+int(factual)+relevance["score"]
+        rank=2*int(selfmatch)+int(outcome_cues)+int(factual)+3*int(contrast)+relevance["score"]
+        if result_start is not None and m.start()>=result_start:rank+=1
         if not outcome_cues:continue
+        # Keep a short contiguous neighboring sentence for anaphora such as
+        # "production was reduced" so the tested endpoint and comparator survive.
+        if contrast and i>0:
+            prior=body[sentences[i-1].start():m.end()].strip()
+            if len(prior)<=1100 and prior.count(";")<=4:
+                quote=prior
         candidates.append((rank,quote))
     seen=set(); output=[]
     for _,q in sorted(candidates,key=lambda x:x[0],reverse=True):
